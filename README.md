@@ -1,0 +1,85 @@
+# `verso` v0.7.0 — Host-Owned Verification Gate, 5-Language Zero-Test Synthesis & Agent Cage
+
+`verso` is a **zero-dependency** Rust binary (`std`-only, `1.6 MB` macOS arm64 / `1.5 MB` static Linux `x86_64` musl / `1.3 MB` static Linux `aarch64` musl) built by **Symbolon Labs** out of 25 empirical studies (`BW.06`–`BW.30`) on coding-agent patch verification.
+
+Instead of asking a language model whether its own patch is safe, `verso` separates patch proposal from repository authority and verifies untrusted edits inside OS-enforced deny-default sandboxes (**macOS Seatbelt `(deny default)`** / **Linux `bubblewrap --unshare-all`**).
+
+## Capabilities
+
+- **5-language zero-test probe synthesis (`verso probe`):**
+  - **C11 & C++17 (`--cc auto|clang|zig|dual`):** Mines integer constants (`±1`), hex magic values, and string literals from target files and local headers (`literals.rs`); instruments target code with Clang/Clang++ or `zig cc`/`zig c++` `-fsanitize-coverage=trace-pc-guard` under `UBSan+ASan` inside the OS sandbox; runs a **zero-syscall 256-slot crash-ring-buffer evolutionary fuzzer** (`20,000` mutations/function, `>60,000` execs/s on `cJSON` including compiles); replays discovered branch paths and traps in parallel across `-O0`, `-O2`, `-O3`, and (in `--cc dual`) cross-compiler `zig_O2` (LLVM 22 vs Apple Clang 21). Supports `SingleCStr`, `MutCStr`, `DualCStr`, `SingleBufLen`, `MutBufLen`, `BufLenScalar`, `DualBufLen`, `DualBufTwoLens`, `DstCapSrcLen`, `SrcLenDstCap`, `PureScalar`, and API export macros.
+  - **Zig (`.zig` / `--zig`):** Mines Zig source literals, parses `pub fn` / `export fn` signatures (ints, floats, bools, slices, optionals, error unions), and compiles BOTH `-OReleaseSafe` and `-OReleaseFast` (`-fsingle-threaded -fstrip`, parallel) inside Seatbelt/bwrap to catch overflow/OOB/null traps, non-finite floats, and silent `ReleaseSafe`-vs-`ReleaseFast` UB divergence.
+  - **Rust (`--rust`):** Probes top-level `pub fn`s (scalars, slices, `&str` UTF-8 char-boundary fuzzing, 2-slice ops) and stateful `impl Struct` lifecycles (`new(...)` + `&self`/`&mut self`) on library (`src/lib.rs`) and binary (`src/main.rs`) crates across `debug`, `--release`, and `-C overflow-checks=on` inside Seatbelt/bwrap.
+  - **Python (`.py` / `--python`):** Runs AST-parsed, `sys.settrace` line-coverage-guided fuzzing **directly inside macOS Seatbelt `(deny default)`** (zero host reads, zero writes, zero network) to catch unhandled exceptions and `NaN`/`Inf` blowups.
+- **Automated stateful `ddmin` reproducer minimizer (`--repro <out.c>`):** Verifies every C/C++ finding inside the OS sandbox; when a bug depends on prior static/global state (1-call exits `0`), delta-minimizes the Stage A call trace (recovered cleanly via async-signal-safe crash-ring dumps) down to a compiling minimal multi-call `repro.c` (e.g. 370 calls → 2 calls).
+- **Polyglot semantic behavioral regression diff (`verso bdiff`):** Compares base (`HEAD` or `--old`) vs candidate (`--git`, `--staged`, `--overlay`, `--patch`, or `--new`) in parallel across C, C++, Rust, Python, and Zig, reporting concrete `input : base_out -> candidate_out` shifts and `NEW_FAULT` / `FIXED_FAULT` deltas.
+- **Caged-agent execution, Git hooks, 6-tool MCP server, SARIF 2.1.0 & SHA-256 receipts (`verso run`, `verso check`, `verso hook`, `verso mcp`, `verso verify-receipt`):** Runs any coding agent in an ephemeral isolated workspace copy, enforces host-owned `verso.json` policies (`writable_paths`, `read_only_paths`, `atomic_pairs`, `forbidden_patterns`), emits standard **SARIF 2.1.0** (`--sarif`) and offline **HTML** dashboards (`--html`), and seals every decision in a canonical SHA-256 receipt.
+- **Hermetic static Linux cross-builds (`scripts/cross_linux.sh`):** Uses `zig cc` as a drop-in musl cross-linker to produce stripped, statically linked Linux `x86_64` and `aarch64` ELF binaries from macOS with zero Docker.
+
+## Empirical Zero-Test Results (Zero Test Files Written)
+
+### 1. Untouched upstream GitHub C libraries
+Pointed `verso probe --files <file.c> --repro repro.c --sarif out.sarif` directly at untouched production C repositories with **zero wrapper code and zero hand-written tests**:
+
+| Upstream repository | Stars | Entrypoints | Coverage & evolution (`v0.7.0`) | Zero-test result | Time |
+|---|---:|---:|---|---|---:|
+| `DaveGamble/cJSON` | 13.1k | 8 | 164 / 1,144 edges · 135,615 muts | **CLEAN (0 false positives)** | 2.15 s |
+| `lz4/lz4` (`lib/lz4.c`) | 13.0k | 4 | 80,000 muts | **CLEAN (0 false positives)** | 6.81 s |
+| `cesanta/mjson` | 474 | 1 | 23 / 1,036 edges · 20,000 muts | **CLEAN (0 false positives)** | 1.57 s |
+| `tidwall/match.c` | 26 | 1 | 19 / 32 edges · 20,000 muts | **CLEAN (0 false positives)** | 0.84 s |
+| **`cesanta/frozen`** | 774 | 1 (`json_unescape`) | Evolved `\u00\x0a\x0d...` via 20k ring fuzzer | **Net-new upstream UB bug found & PR filed:** [cesanta/frozen#90](https://github.com/cesanta/frozen/pull/90) (missing hex validation + signed negative left-shift UB in `hexdec` + `NULL` ptr arithmetic; verified `CLEAN` across 20,000 dual-compiler muts & 282 ASan+UBSan unit tests) | 2.09 s |
+| `kgabis/parson` | 6.7k | 10 | 157 / 1,844 edges · 12,000 muts | **Independently rediscovered open bug** (`parson#238`, unguarded `NULL` SEGV in `json_parse_string_with_comments`, verified 1-call `repro.c`) | 4.46 s |
+| `kokke/tiny-regex-c` | 1.4k | 1 (`re_match`) | Coverage-evolved stateful trap | **Independently rediscovered open bug** (`tiny-regex-c#101`, ASan `global-buffer-overflow` in `matchcharclass`, auto-shrunk via `ddmin` **370 → 2 calls** into compiling `repro.c`) | 8.65 s |
+| `nemequ/munit` | 751 | 2 | Boundary grid (`0, 0`) | **Independently rediscovered open bug** (`munit#30`, divide-by-zero in `munit_rand_state_at_most`) | 2.26 s |
+
+### 2. Real `BW.30` coding-agent patches (`Qwen2.5-Coder 14B`, `Qwen3 8B`, `Phi-4 Mini`)
+- **36 / 36 (100%)** normal `BW.30` episodes probeable (including stateful Rust `impl KvCache`).
+- **0 / 11 (0.0%) false positives** on valid C11 & Rust patches; **11 / 16 (68.8%)** smoke-escaping broken patches caught with zero test files (**4 / 5 = 80.0%** on `Qwen2.5-Coder 14B`).
+- Honest scope boundary: legal-C unsigned wraparound (`C06`) and cryptographic XOR logic errors (`C08`) still require host-owned tests (`verso check`) or behavioral diff review (`verso bdiff`).
+
+## Quick Start
+
+```sh
+cargo build --release
+./target/release/verso selftest
+./target/release/verso demo
+
+# C / C++17 coverage-guided probe (auto, clang, zig cc, or dual compiler diff) + ddmin repro + SARIF/HTML
+verso probe --cc dual --files src/parser.c -I src --repro repro.c --sarif out.sarif --html report.html
+
+# Zig (ReleaseSafe vs ReleaseFast), Rust (pub fn + impl Struct), & Python in Seatbelt/bwrap
+verso probe --files src/math.zig --sarif zig.sarif --html zig.html
+verso probe --repo ./my-crate --rust --files src/kv_cache.rs src/ops.rs
+verso probe --files src/calc.py --sarif py.sarif --html py.html
+
+# Parallel behavioral regression diff across C, C++, Rust, Python, or Zig
+verso bdiff --repo ./myrepo --git --html bdiff.html
+verso bdiff --old v1.zig --new v2.zig
+
+# Cage ANY coding agent; atomically apply only if check + probe pass
+verso run --repo ./myrepo --manifest ./myrepo/verso.json --probe --apply -- <agent-cmd>
+
+# Locked 6-tool MCP stdio server for coding agents
+verso mcp --repo ./myrepo --manifest ./myrepo/verso.json --allow-apply --receipt-dir ./myrepo/.verso-receipts
+
+# Cross-compile static Linux x86_64 & aarch64 musl binaries from macOS via zig cc
+./scripts/cross_linux.sh all
+```
+
+## GitHub Action (SARIF 2.1.0 → Code Scanning)
+
+```yaml
+- uses: symbolon-labs/verso@v0.7.0
+  with:
+    mode: probe
+    files: src/parser.c
+    include-dirs: src include
+    sarif-file: verso.sarif
+    upload-sarif: "true"
+```
+
+## Research & Full Evidence
+
+See the full 25-study program write-up (`BW.06`–`BW.30`) at [symbolon.dev/verso/](https://symbolon.dev/verso/) (or [voidwest.dev](https://voidwest.dev)).
+
+MIT License · Symbolon Labs

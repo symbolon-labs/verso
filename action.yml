@@ -1,0 +1,194 @@
+name: "Verso Verification Gate & Differential Probe"
+description: "Run zero-dependency Verso zero-test coverage-guided differential probes, behavioral diffs, or manifest checks inside an OS deny-default sandbox and upload SARIF 2.1.0 to GitHub Code Scanning."
+author: "Symbolon Labs"
+branding:
+  icon: "shield"
+  color: "purple"
+
+inputs:
+  mode:
+    description: "Subcommand to run: probe, bdiff, or check"
+    required: false
+    default: "probe"
+  files:
+    description: "Space-separated source files to probe (for mode: probe)"
+    required: false
+    default: ""
+  include-dirs:
+    description: "Space-separated C/C++ include directories (-I)"
+    required: false
+    default: ""
+  cc:
+    description: "C/C++ compiler backend: auto, clang, zig, or dual"
+    required: false
+    default: "auto"
+  manifest:
+    description: "Path to verso.json manifest (for mode: check)"
+    required: false
+    default: "verso.json"
+  repo:
+    description: "Repository path (for Rust probes, bdiff, or check)"
+    required: false
+    default: "."
+  rust:
+    description: "Set to 'true' for Rust crate probing"
+    required: false
+    default: "false"
+  sarif-file:
+    description: "Output SARIF 2.1.0 path"
+    required: false
+    default: "verso.sarif"
+  html-file:
+    description: "Optional offline HTML audit report path"
+    required: false
+    default: ""
+  repro-file:
+    description: "Optional standalone C/C++ reproducer output path (mode: probe)"
+    required: false
+    default: ""
+  upload-sarif:
+    description: "Upload SARIF 2.1.0 results to GitHub Code Scanning"
+    required: false
+    default: "true"
+  version:
+    description: "Release tag to download (e.g. v0.7.0) or 'source' to build with cargo"
+    required: false
+    default: "v0.7.0"
+
+outputs:
+  sarif-file:
+    description: "Path to the emitted SARIF 2.1.0 file"
+    value: ${{ inputs.sarif-file }}
+  exit-code:
+    description: "Exit code returned by verso (0 = clean/accepted, 1 = fault/rejected)"
+    value: ${{ steps.run-verso.outputs.exit_code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Ensure OS sandbox runtime (bubblewrap on Linux)
+      shell: bash
+      run: |
+        if [[ "${RUNNER_OS}" == "Linux" ]]; then
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq bubblewrap clang
+          fi
+        fi
+
+    - name: Install verso binary
+      shell: bash
+      env:
+        VERSO_VERSION: ${{ inputs.version }}
+      run: |
+        mkdir -p "${RUNNER_TEMP}/verso-bin"
+        BIN="${RUNNER_TEMP}/verso-bin/verso"
+        ASSET=""
+        if [[ "${RUNNER_OS}" == "Linux" ]]; then
+          if [[ "${RUNNER_ARCH}" == "ARM64" ]]; then
+            ASSET="verso-aarch64-unknown-linux-musl"
+          else
+            ASSET="verso-x86_64-unknown-linux-musl"
+          fi
+        elif [[ "${RUNNER_OS}" == "macOS" && "${RUNNER_ARCH}" == "ARM64" ]]; then
+          ASSET="verso-aarch64-apple-darwin"
+        fi
+
+        if [[ "${VERSO_VERSION}" != "source" && -n "${ASSET}" ]]; then
+          URL="https://github.com/symbolon-labs/verso/releases/download/${VERSO_VERSION}/${ASSET}"
+          if curl -fsSL "${URL}" -o "${BIN}"; then
+            chmod +x "${BIN}"
+            echo "${RUNNER_TEMP}/verso-bin" >> "${GITHUB_PATH}"
+            exit 0
+          fi
+        fi
+
+        echo "Falling back to cargo build from action source..."
+        cargo build --release --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml"
+        cp "${GITHUB_ACTION_PATH}/target/release/verso" "${BIN}"
+        chmod +x "${BIN}"
+        echo "${RUNNER_TEMP}/verso-bin" >> "${GITHUB_PATH}"
+
+    - name: Run verso
+      id: run-verso
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_INCS: ${{ inputs.include-dirs }}
+        INPUT_CC: ${{ inputs.cc }}
+        INPUT_MANIFEST: ${{ inputs.manifest }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_RUST: ${{ inputs.rust }}
+        INPUT_SARIF: ${{ inputs.sarif-file }}
+        INPUT_HTML: ${{ inputs.html-file }}
+        INPUT_REPRO: ${{ inputs.repro-file }}
+      run: |
+        set +e
+        CMD=(verso "${INPUT_MODE}")
+        case "${INPUT_MODE}" in
+          probe)
+            if [[ "${INPUT_RUST}" == "true" ]]; then
+              CMD+=(--repo "${INPUT_REPO}" --rust)
+            else
+              CMD+=(--cc "${INPUT_CC}")
+            fi
+            if [[ -n "${INPUT_FILES}" ]]; then
+              CMD+=(--files)
+              read -ra F_ARR <<< "${INPUT_FILES}"
+              CMD+=("${F_ARR[@]}")
+            fi
+            if [[ -n "${INPUT_INCS}" ]]; then
+              read -ra I_ARR <<< "${INPUT_INCS}"
+              for inc in "${I_ARR[@]}"; do
+                CMD+=(-I "${inc}")
+              done
+            fi
+            if [[ -n "${INPUT_REPRO}" ]]; then
+              CMD+=(--repro "${INPUT_REPRO}")
+            fi
+            if [[ -n "${INPUT_SARIF}" ]]; then
+              CMD+=(--sarif "${INPUT_SARIF}")
+            fi
+            if [[ -n "${INPUT_HTML}" ]]; then
+              CMD+=(--html "${INPUT_HTML}")
+            fi
+            ;;
+          bdiff)
+            CMD+=(--repo "${INPUT_REPO}" --git)
+            if [[ -n "${INPUT_HTML}" ]]; then
+              CMD+=(--html "${INPUT_HTML}")
+            fi
+            ;;
+          check)
+            CMD+=(--repo "${INPUT_REPO}" --manifest "${INPUT_MANIFEST}" --git)
+            if [[ -n "${INPUT_SARIF}" ]]; then
+              CMD+=(--sarif "${INPUT_SARIF}")
+            fi
+            if [[ -n "${INPUT_HTML}" ]]; then
+              CMD+=(--html "${INPUT_HTML}")
+            fi
+            ;;
+          *)
+            echo "error: unsupported mode '${INPUT_MODE}'" >&2
+            exit 2
+            ;;
+        esac
+
+        echo "Running: ${CMD[*]}"
+        "${CMD[@]}"
+        RC=$?
+        echo "exit_code=${RC}" >> "${GITHUB_OUTPUT}"
+        exit 0
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: ${{ inputs.upload-sarif == 'true' && inputs.sarif-file != '' && hashFiles(inputs.sarif-file) != '' }}
+      uses: github/codeql-action/upload-sarif@v3
+      continue-on-error: true
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+
+    - name: Enforce verso verdict
+      shell: bash
+      run: |
+        exit ${{ steps.run-verso.outputs.exit_code }}

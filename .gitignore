@@ -1,0 +1,5 @@
+/target
+*.sarif
+*.html
+repro*.c
+.DS_Store

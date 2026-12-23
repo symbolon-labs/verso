@@ -63,7 +63,7 @@ pub fn build_seatbelt_profile(binary: &Path, extra_read_dirs: &[PathBuf]) -> Str
              (subpath \"/usr\")\n\
              (subpath \"/System\")\n\
              (subpath \"/private/preboot\")\n\
-             (subpath \"/Applications/Xcode.app/Contents/Developer/Toolchains\")\n\
+             (regex #\"^/Applications/Xcode[^/]*\\.app/Contents/Developer/Toolchains\")\n\
              (subpath \"/Library/Developer/CommandLineTools\")\n\
              (literal \"/\")\n\
              (literal \"{bin_str}\")\n\

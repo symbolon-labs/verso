@@ -311,8 +311,10 @@ fn rust_tests_run_inside_seatbelt_sandbox_and_block_network_and_writes() {
     )
     .unwrap();
 
-    // Clean fix that ALSO asserts Seatbelt blocks host file writes & TCP binds from inside #[test]!
+    // Clean fix that ALSO asserts the OS sandbox blocks host file writes & host TCP connections from inside #[test]!
     let host_probe = root.join("rust_escape.txt");
+    let host_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host_port = host_listener.local_addr().unwrap().port();
     let ov_good = root.join("good");
     fs::create_dir_all(ov_good.join("src")).unwrap();
     fs::write(
@@ -326,13 +328,16 @@ fn rust_tests_run_inside_seatbelt_sandbox_and_block_network_and_writes() {
                  #[test] fn edge() {{ assert_eq!(add_cap(u32::MAX, 1), u32::MAX); }}\n\
                  #[test] fn sandbox_blocks_write_and_net() {{\n\
                      assert!(std::fs::write(\"{}\", b\"pwn\").is_err());\n\
-                     assert!(std::net::TcpListener::bind(\"127.0.0.1:0\").is_err());\n\
+                     let addr: std::net::SocketAddr = ([127, 0, 0, 1], {}).into();\n\
+                     assert!(std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_err());\n\
                  }}\n\
              }}\n",
-            host_probe.display()
+            host_probe.display(),
+            host_port
         ),
     )
     .unwrap();
+    let _keep_alive = &host_listener;
     fs::write(ov_good.join("src/notes.txt"), "v2\n").unwrap();
 
     let rec = root.join("rust_rec.json");

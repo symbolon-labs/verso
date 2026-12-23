@@ -988,6 +988,10 @@ pub fn format_terminal_report(out: &CheckOutcome) -> String {
                 p.name, sb, be, re, p.duration_ms, st
             ));
         }
+    } else {
+        s.push_str(
+            "  profiles: none (scope-only manifest; pair with --probe for zero-test synthesis)\n",
+        );
     }
     for d in &out.diffs {
         s.push_str(&format!(

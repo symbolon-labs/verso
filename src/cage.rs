@@ -139,6 +139,8 @@ pub fn run_caged_agent(
     enable_probe: bool,
     probe_strict: bool,
     isolation: AgentIsolation,
+    agent_extra_reads: &[PathBuf],
+    agent_pass_env: &[String],
     apply: bool,
     shared_target_dir: Option<&Path>,
     sign_key: Option<&[u8]>,
@@ -165,6 +167,11 @@ pub fn run_caged_agent(
         copy_tree(&real_repo, &cage_ws, &ignore_set)?;
 
         let mut agent_env = BTreeMap::new();
+        for var in agent_pass_env {
+            if let Ok(val) = std::env::var(var) {
+                agent_env.insert(var.clone(), val);
+            }
+        }
         agent_env.insert("VERSO_CAGED".into(), "1".into());
         agent_env.insert(
             "VERSO_WORKSPACE".into(),
@@ -179,7 +186,7 @@ pub fn run_caged_agent(
                     agent_cmd,
                     &cage_ws,
                     &[cage_ws.clone(), agent_tmp.clone()],
-                    &[],
+                    agent_extra_reads,
                     std::slice::from_ref(&real_repo),
                     &agent_env,
                     allow_net,

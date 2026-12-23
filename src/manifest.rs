@@ -107,10 +107,7 @@ impl VersoManifest {
         let profiles_json = v
             .get("profiles")
             .and_then(|x| x.as_arr())
-            .ok_or_else(|| "manifest requires non-empty 'profiles' array".to_string())?;
-        if profiles_json.is_empty() {
-            return Err("manifest 'profiles' array cannot be empty".into());
-        }
+            .ok_or_else(|| "manifest requires 'profiles' array (may be empty for scope/probe-only runs)".to_string())?;
 
         let mut profiles = Vec::new();
         for p in profiles_json {

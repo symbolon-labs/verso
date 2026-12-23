@@ -301,6 +301,16 @@ fn build_workspace_seatbelt_profile(
             }
         }
     }
+    for env_dir in ["RUSTUP_HOME", "CARGO_HOME"] {
+        if let Ok(val) = std::env::var(env_dir) {
+            if let Ok(cp) = fs::canonicalize(&val) {
+                reads.push_str(&format!(
+                    "    (subpath \"{}\")\n",
+                    seat_escape(&cp.to_string_lossy())
+                ));
+            }
+        }
+    }
     for dir in extra_read_dirs {
         let cp = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
         reads.push_str(&format!(
@@ -374,10 +384,54 @@ fn build_workspace_seatbelt_profile(
     )
 }
 
+/// Apply a strict environment-variable allowlist for workspace-sandboxed processes
+/// (builds and caged agents) so host secrets (e.g. AWS keys, GitHub tokens, `VERSO_SIGN_KEY`)
+/// are never silently inherited into untrusted code on either macOS or Linux.
+fn apply_sanitized_workspace_env(
+    c: &mut Command,
+    build_tmp: &Path,
+    env_overrides: &BTreeMap<String, String>,
+) {
+    const SAFE_HOST_ENV: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "CC",
+        "CXX",
+        "AR",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ];
+    c.env_clear();
+    for key in SAFE_HOST_ENV {
+        if let Ok(val) = std::env::var(key) {
+            c.env(key, val);
+        }
+    }
+    c.env("TMPDIR", build_tmp)
+        .env("TEMP", build_tmp)
+        .env("TMP", build_tmp)
+        .env("XDG_CACHE_HOME", build_tmp);
+    for (k, v) in env_overrides {
+        c.env(k, v);
+    }
+}
+
 /// Execute a multi-process workspace workload (build step or caged agent) inside an OS sandbox
-/// (macOS Seatbelt `(deny default)` or Linux `bwrap`), restricting ALL filesystem writes to
-/// `writable_dirs`, blocking `deny_paths` (such as the live repository), and blocking network
-/// unless `allow_network == true`.
+/// (macOS Seatbelt `(deny default)` or Linux `bwrap` allowlist mount namespace), confining ALL
+/// filesystem reads to OS runtime + toolchain + explicit `extra_read_dirs` + `writable_dirs`,
+/// ALL writes strictly to `writable_dirs`, scrubbing inherited host env secrets, and blocking
+/// outbound network unless `allow_network == true`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_workspace_sandboxed(
     cmd: &[String],
@@ -424,11 +478,8 @@ pub fn run_workspace_sandboxed(
         for a in &cmd[1..] {
             c.arg(a);
         }
-        c.current_dir(&canon_cwd)
-            .env("TMPDIR", &build_tmp);
-        for (k, v) in env_overrides {
-            c.env(k, v);
-        }
+        c.current_dir(&canon_cwd);
+        apply_sanitized_workspace_env(&mut c, &build_tmp, env_overrides);
         c
     } else if cfg!(target_os = "linux") {
         let mut c = Command::new("bwrap");
@@ -436,25 +487,98 @@ pub fn run_workspace_sandboxed(
         if !allow_network {
             c.arg("--unshare-net");
         }
-        c.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
-        // Mask common host credential directories read/write inside bwrap
-        if let Ok(home) = std::env::var("HOME") {
-            let hp = PathBuf::from(&home);
-            for secret_dir in [".ssh", ".aws", ".gnupg", ".config/gh"] {
-                let sp = hp.join(secret_dir);
-                if sp.is_dir() {
-                    let s = sp.to_string_lossy().into_owned();
-                    c.args(["--tmpfs", &s, "--remount-ro", &s]);
+        c.args(["--dev", "/dev", "--proc", "/proc"]);
+
+        let mut mounted_reads: Vec<PathBuf> = Vec::new();
+
+        // 1. OS runtime and system toolchains (strict allowlist; never --ro-bind / /).
+        // Preserve merged-/usr symlinks (/bin -> usr/bin, /lib -> usr/lib, etc.) cleanly.
+        for sys in [
+            "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/opt", "/nix",
+        ] {
+            let p = Path::new(sys);
+            if let Ok(meta) = fs::symlink_metadata(p) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(target) = fs::read_link(p) {
+                        let ts = target.to_string_lossy().into_owned();
+                        c.args(["--symlink", &ts, sys]);
+                    }
+                } else if meta.is_dir() {
+                    c.args(["--ro-bind", sys, sys]);
+                    mounted_reads.push(p.to_path_buf());
                 }
             }
         }
-        // Mask explicitly denied paths (e.g., live repository during builds and caged agent runs)
+
+        // 2. Minimal safe /etc subset (excludes /etc/passwd, /etc/shadow, host creds).
+        let mut etc_allow: Vec<&str> = vec![
+            "/etc/ld.so.cache",
+            "/etc/ld.so.conf",
+            "/etc/ld.so.conf.d",
+            "/etc/alternatives",
+            "/etc/ssl",
+            "/etc/ca-certificates",
+            "/etc/ca-certificates.conf",
+            "/etc/nsswitch.conf",
+            "/etc/localtime",
+        ];
+        if allow_network {
+            etc_allow.extend(["/etc/resolv.conf", "/etc/hosts", "/etc/services", "/etc/protocols"]);
+        }
+        for ep in etc_allow {
+            let p = Path::new(ep);
+            if p.exists() {
+                c.args(["--ro-bind", ep, ep]);
+                mounted_reads.push(p.to_path_buf());
+            }
+        }
+
+        // 3. Toolchain subdirectories ONLY (mirrors macOS Seatbelt; $HOME itself is NOT mounted).
+        let mut tc_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            let hp = PathBuf::from(&home);
+            for sub in [".rustup", ".cargo", ".cache/zig"] {
+                let p = hp.join(sub);
+                if p.exists() {
+                    tc_dirs.push(fs::canonicalize(&p).unwrap_or(p));
+                }
+            }
+        }
+        for env_dir in ["RUSTUP_HOME", "CARGO_HOME"] {
+            if let Ok(val) = std::env::var(env_dir) {
+                let p = PathBuf::from(&val);
+                if p.exists() {
+                    tc_dirs.push(fs::canonicalize(&p).unwrap_or(p));
+                }
+            }
+        }
+        for rd in extra_read_dirs {
+            if rd.exists() {
+                tc_dirs.push(fs::canonicalize(rd).unwrap_or_else(|_| rd.clone()));
+            }
+        }
+        tc_dirs.sort();
+        tc_dirs.dedup();
+        for rd in &tc_dirs {
+            let overlaps_w = canon_writable
+                .iter()
+                .any(|w| w.starts_with(rd) || rd.starts_with(w));
+            if !overlaps_w {
+                let rs = rd.to_string_lossy().into_owned();
+                c.args(["--ro-bind", &rs, &rs]);
+                mounted_reads.push(rd.clone());
+            }
+        }
+
+        // 4. Mask any deny_path that falls inside an allowlisted read mount
+        //    (paths outside mounted_reads do not exist in the mount namespace at all).
         for dp in deny_paths {
             let cp = fs::canonicalize(dp).unwrap_or_else(|_| dp.clone());
             let overlaps_w = canon_writable
                 .iter()
                 .any(|w| w.starts_with(&cp) || cp.starts_with(w));
-            if !overlaps_w {
+            let under_read = mounted_reads.iter().any(|r| cp.starts_with(r));
+            if !overlaps_w && under_read {
                 let ds = cp.to_string_lossy().into_owned();
                 if cp.is_dir() {
                     c.args(["--tmpfs", &ds, "--remount-ro", &ds]);
@@ -463,21 +587,21 @@ pub fn run_workspace_sandboxed(
                 }
             }
         }
-        // Bind ONLY approved writable directories read-write
+
+        // 5. Bind ONLY approved writable directories read-write, then lock root tmpfs read-only.
         for wd in &canon_writable {
             let ws = wd.to_string_lossy().into_owned();
             c.args(["--bind", &ws, &ws]);
         }
+        c.args(["--remount-ro", "/"]);
+
         let cwd_s = canon_cwd.to_string_lossy().into_owned();
         c.args(["--chdir", &cwd_s, "--"]);
         c.arg(&cmd[0]);
         for a in &cmd[1..] {
             c.arg(a);
         }
-        c.env("TMPDIR", &build_tmp);
-        for (k, v) in env_overrides {
-            c.env(k, v);
-        }
+        apply_sanitized_workspace_env(&mut c, &build_tmp, env_overrides);
         c
     } else {
         return Err("OS workspace sandbox requires macOS (sandbox-exec) or Linux (bwrap)".into());

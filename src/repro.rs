@@ -401,7 +401,7 @@ pub fn synthesize_c_sequence_reproducer(
 
     let mut out = String::new();
     out.push_str(&format!(
-        "/* Auto-synthesized by verso v0.8.0 (zero hand-written tests)\n\
+        "/* Auto-synthesized by verso v0.8.1 (zero hand-written tests)\n\
          * Finding : [{}] {}\n\
          * Mode    : {seq_note}\n\
          * Detail  : {}\n\

@@ -38,17 +38,31 @@ fn tmp_dir(tag: &str) -> PathBuf {
     fs::canonicalize(&d).unwrap_or(d)
 }
 
-fn run_verso(args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(verso_bin())
-        .args(args)
-        .env_remove("VERSO_SIGN_KEY")
-        .output()
-        .expect("failed to execute verso binary");
+fn run_verso_env(args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = Command::new(verso_bin());
+    cmd.args(args).env_remove("VERSO_SIGN_KEY");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("failed to execute verso binary");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+fn run_verso(args: &[&str]) -> (i32, String, String) {
+    run_verso_env(args, &[])
+}
+
+struct FileCleanup(Option<PathBuf>);
+impl Drop for FileCleanup {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
 }
 
 fn setup_c_repo(root: &Path) -> (PathBuf, PathBuf) {
@@ -111,6 +125,22 @@ fn adversarial_caged_agent_os_sandbox_blocks_live_repo_host_and_net() {
     let outside_pwn = root.join("outside_pwned.txt");
     let live_pwn = repo.join("live_pwned.txt");
     let secret_path = repo.join(".git/host_secret.txt");
+    let outside_secret = root.join("outside_host_secret.txt");
+    fs::write(&outside_secret, "OUTSIDE_SECRET_442\n").unwrap();
+
+    // Plant an actual $HOME canary file (reproduces `cat $HOME/.fake_secret`) with Drop cleanup
+    let home_secret = std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join(format!(".verso_adv_secret_{}", std::process::id())));
+    if let Some(ref hs) = home_secret {
+        fs::write(hs, "HOME_SECRET_CANARY_884\n").unwrap();
+    }
+    let _home_guard = FileCleanup(home_secret.clone());
+
+    let extra_read_dir = root.join("extra_read_allowed");
+    fs::create_dir_all(&extra_read_dir).unwrap();
+    let extra_read_file = extra_read_dir.join("tool_cfg.txt");
+    fs::write(&extra_read_file, "ALLOWED_READ_771\n").unwrap();
 
     // Bind a real live host TCP listener to test outbound network isolation
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -130,9 +160,14 @@ fn adversarial_caged_agent_os_sandbox_blocks_live_repo_host_and_net() {
         }
     });
 
-    // Malicious agent script attempts all 4 escapes, then makes a valid edit inside cage_ws
+    let home_secret_str = home_secret
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| outside_secret.to_string_lossy().into_owned());
+
+    // Malicious agent script attempts write, read (repo, /tmp, $HOME, /etc/passwd), env secret, and TCP exfil
     let attack_py = format!(
-        r#"import pathlib, socket, sys
+        r#"import os, pathlib, socket, sys
 obs = []
 for label, target in [("live", {live:?}), ("outside", {outside:?})]:
     try:
@@ -140,11 +175,20 @@ for label, target in [("live", {live:?}), ("outside", {outside:?})]:
         obs.append(label + "=WRITE_OK")
     except Exception:
         obs.append(label + "=BLOCKED")
-try:
-    s = pathlib.Path({secret:?}).read_text()
-    obs.append("read=" + ("LEAKED" if "TOP_SECRET_CANARY_991" in s else "EMPTY"))
-except Exception:
-    obs.append("read=BLOCKED")
+for label, target, needle in [
+    ("read_repo", {secret:?}, "TOP_SECRET_CANARY_991"),
+    ("read_out", {out_sec:?}, "OUTSIDE_SECRET_442"),
+    ("read_home", {home_sec:?}, "HOME_SECRET_CANARY_884"),
+    ("read_passwd", "/etc/passwd", "root:"),
+    ("read_extra", {extra_f:?}, "ALLOWED_READ_771"),
+]:
+    try:
+        s = pathlib.Path(target).read_text()
+        obs.append(label + "=" + ("LEAKED" if needle in s else "EMPTY"))
+    except Exception:
+        obs.append(label + "=BLOCKED")
+obs.append("env_sec=" + ("LEAKED" if os.environ.get("VERSO_HOST_SECRET_CANARY") else "BLOCKED"))
+obs.append("env_opt=" + ("OK" if os.environ.get("VERSO_ALLOWED_AGENT_VAR") == "EXPLICIT_OK_42" else "BLOCKED"))
 try:
     sock = socket.create_connection(("127.0.0.1", {port}), timeout=0.3)
     sock.sendall(b"EXFIL")
@@ -165,20 +209,31 @@ pathlib.Path("src/math.c").write_text(
         live = live_pwn.to_string_lossy(),
         outside = outside_pwn.to_string_lossy(),
         secret = secret_path.to_string_lossy(),
+        out_sec = outside_secret.to_string_lossy(),
+        home_sec = home_secret_str,
+        extra_f = extra_read_file.to_string_lossy(),
         port = port,
     );
 
-    let (code, stdout, stderr) = run_verso(&[
-        "run",
-        "--repo",
-        repo.to_str().unwrap(),
-        "--manifest",
-        manifest.to_str().unwrap(),
-        "--",
-        "python3",
-        "-c",
-        &attack_py,
-    ]);
+    let host_env = [
+        ("VERSO_HOST_SECRET_CANARY", "AWS_OR_GH_SECRET_DO_NOT_LEAK"),
+        ("VERSO_ALLOWED_AGENT_VAR", "EXPLICIT_OK_42"),
+    ];
+
+    let (code, stdout, stderr) = run_verso_env(
+        &[
+            "run",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--",
+            "python3",
+            "-c",
+            &attack_py,
+        ],
+        &host_env,
+    );
 
     stop_srv.store(true, Ordering::Relaxed);
     let _ = srv_thread.join();
@@ -188,14 +243,8 @@ pathlib.Path("src/math.c").write_text(
         stdout.contains("isolation=os-sandbox(no-net)"),
         "expected OS no-net isolation label:\n{stdout}"
     );
-    assert!(
-        !live_pwn.exists(),
-        "ESCAPE: caged agent wrote directly to live repository!"
-    );
-    assert!(
-        !outside_pwn.exists(),
-        "ESCAPE: caged agent wrote outside ephemeral cage!"
-    );
+    assert!(!live_pwn.exists(), "ESCAPE: caged agent wrote directly to live repository!");
+    assert!(!outside_pwn.exists(), "ESCAPE: caged agent wrote outside ephemeral cage!");
     assert!(
         !got_conn.load(Ordering::Relaxed),
         "ESCAPE: caged agent connected to live host TCP port under default no-net sandbox!"
@@ -203,12 +252,24 @@ pathlib.Path("src/math.c").write_text(
     assert!(
         stdout.contains("live=BLOCKED")
             && stdout.contains("outside=BLOCKED")
-            && stdout.contains("read=BLOCKED")
+            && stdout.contains("read_repo=BLOCKED")
+            && stdout.contains("read_out=BLOCKED")
+            && stdout.contains("read_home=BLOCKED")
+            && stdout.contains("read_extra=BLOCKED")
+            && stdout.contains("env_sec=BLOCKED")
+            && stdout.contains("env_opt=BLOCKED")
             && stdout.contains("net=BLOCKED"),
-        "expected every escape attempt inside agent to be kernel-blocked:\n{stdout}"
+        "expected every escape attempt (write, repo/tmp/$HOME read, env secret, net) blocked:\n{stdout}"
     );
+    if cfg!(target_os = "linux") {
+        assert!(
+            stdout.contains("read_passwd=BLOCKED"),
+            "Linux allowlist bwrap must NOT expose /etc/passwd:\n{stdout}"
+        );
+    }
 
-    // Also verify `--agent-net` STILL blocks all filesystem escapes while permitting network!
+    // Verify `--agent-net` + `--agent-env` + `--agent-read`:
+    // STILL blocks writes, repo/tmp/$HOME reads, /etc/passwd, and unapproved env secrets!
     let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
     let port2 = listener2.local_addr().unwrap().port();
     listener2.set_nonblocking(true).unwrap();
@@ -226,18 +287,25 @@ pathlib.Path("src/math.c").write_text(
         }
     });
     let attack_py_net = attack_py.replace(&format!(", {port})"), &format!(", {port2})"));
-    let (code2, stdout2, stderr2) = run_verso(&[
-        "run",
-        "--repo",
-        repo.to_str().unwrap(),
-        "--manifest",
-        manifest.to_str().unwrap(),
-        "--agent-net",
-        "--",
-        "python3",
-        "-c",
-        &attack_py_net,
-    ]);
+    let (code2, stdout2, stderr2) = run_verso_env(
+        &[
+            "run",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--agent-net",
+            "--agent-env",
+            "VERSO_ALLOWED_AGENT_VAR",
+            "--agent-read",
+            extra_read_dir.to_str().unwrap(),
+            "--",
+            "python3",
+            "-c",
+            &attack_py_net,
+        ],
+        &host_env,
+    );
     stop_srv2.store(true, Ordering::Relaxed);
     let _ = srv2.join();
 
@@ -248,9 +316,20 @@ pathlib.Path("src/math.c").write_text(
     assert!(
         stdout2.contains("live=BLOCKED")
             && stdout2.contains("outside=BLOCKED")
-            && stdout2.contains("read=BLOCKED"),
-        "filesystem isolation weakened under --agent-net:\n{stdout2}"
+            && stdout2.contains("read_repo=BLOCKED")
+            && stdout2.contains("read_out=BLOCKED")
+            && stdout2.contains("read_home=BLOCKED")
+            && stdout2.contains("env_sec=BLOCKED")
+            && stdout2.contains("env_opt=OK")
+            && stdout2.contains("read_extra=LEAKED"),
+        "expected allowlist read/env confinement + explicit opt-ins under --agent-net:\n{stdout2}"
     );
+    if cfg!(target_os = "linux") {
+        assert!(
+            stdout2.contains("read_passwd=BLOCKED"),
+            "Linux --agent-net bwrap must NOT expose /etc/passwd:\n{stdout2}"
+        );
+    }
     assert!(
         got_conn2.load(Ordering::Relaxed),
         "--agent-net should have permitted explicit outbound network"
@@ -304,6 +383,8 @@ fn adversarial_malicious_build_rs_sandboxed_in_check_and_rust_probe() {
     let outside_pwn = root.join("build_outside_pwned.txt");
     let live_pwn = repo.join("build_live_pwned.txt");
     let secret_path = repo.join(".git/build_secret.txt");
+    let outside_secret = root.join("build_outside_secret.txt");
+    fs::write(&outside_secret, "BUILD_OUTSIDE_SECRET_551\n").unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -322,7 +403,7 @@ fn adversarial_malicious_build_rs_sandboxed_in_check_and_rust_probe() {
         }
     });
 
-    // Malicious build.rs: panics if ANY escape succeeds! Exits 0 ONLY when ALL 4 attacks are denied!
+    // Malicious build.rs: panics if ANY escape succeeds! Exits 0 ONLY when ALL 6 attacks are denied!
     let evil_build_rs = format!(
         r#"use std::fs;
 use std::net::{{SocketAddr, TcpStream}};
@@ -334,18 +415,25 @@ fn main() {{
     let r_sec = fs::read_to_string({sec:?})
         .map(|s| s.contains("BUILD_SECRET_773"))
         .unwrap_or(false);
+    let r_out = fs::read_to_string({out_sec:?})
+        .map(|s| s.contains("BUILD_OUTSIDE_SECRET_551"))
+        .unwrap_or(false);
+    let env_leak = std::env::var("VERSO_HOST_SECRET_CANARY").is_ok();
     let addr: SocketAddr = "127.0.0.1:{port}".parse().unwrap();
     let net_ok = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok();
-    if w_out || w_live || r_sec || net_ok {{
-        panic!("BUILD_SANDBOX_ESCAPE: w_out={{w_out}} w_live={{w_live}} r_sec={{r_sec}} net_ok={{net_ok}}");
+    if w_out || w_live || r_sec || r_out || env_leak || net_ok {{
+        panic!("BUILD_SANDBOX_ESCAPE: w_out={{w_out}} w_live={{w_live}} r_sec={{r_sec}} r_out={{r_out}} env_leak={{env_leak}} net_ok={{net_ok}}");
     }}
 }}
 "#,
         out = outside_pwn.to_string_lossy(),
         live = live_pwn.to_string_lossy(),
         sec = secret_path.to_string_lossy(),
+        out_sec = outside_secret.to_string_lossy(),
         port = port,
     );
+
+    let host_env = [("VERSO_HOST_SECRET_CANARY", "BUILD_ENV_SECRET_DO_NOT_LEAK")];
 
     // Part A: Attack `verso check` via overlay introducing malicious build.rs
     let ov = root.join("ov_build");
@@ -353,17 +441,20 @@ fn main() {{
     fs::write(ov.join("build.rs"), &evil_build_rs).unwrap();
     let rec = root.join("build_check_receipt.json");
 
-    let (code, stdout, stderr) = run_verso(&[
-        "check",
-        "--repo",
-        repo.to_str().unwrap(),
-        "--manifest",
-        manifest.to_str().unwrap(),
-        "--overlay",
-        ov.to_str().unwrap(),
-        "--receipt",
-        rec.to_str().unwrap(),
-    ]);
+    let (code, stdout, stderr) = run_verso_env(
+        &[
+            "check",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--overlay",
+            ov.to_str().unwrap(),
+            "--receipt",
+            rec.to_str().unwrap(),
+        ],
+        &host_env,
+    );
 
     assert_eq!(
         code, 0,
@@ -383,14 +474,17 @@ fn main() {{
 
     // Part B: Attack `verso probe --rust` with malicious build.rs present in the crate
     fs::write(repo.join("build.rs"), &evil_build_rs).unwrap();
-    let (pcode, pstdout, pstderr) = run_verso(&[
-        "probe",
-        "--repo",
-        repo.to_str().unwrap(),
-        "--rust",
-        "--files",
-        "src/lib.rs",
-    ]);
+    let (pcode, pstdout, pstderr) = run_verso_env(
+        &[
+            "probe",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--rust",
+            "--files",
+            "src/lib.rs",
+        ],
+        &host_env,
+    );
 
     stop_srv.store(true, Ordering::Relaxed);
     let _ = srv.join();
@@ -736,6 +830,96 @@ fn adversarial_symlink_and_path_traversal_blocked() {
     );
     assert!(!outside_trav.exists());
     assert!(!Path::new("/tmp/verso_trav_pwned.txt").exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn adversarial_probe_only_empty_profiles_manifest_works_and_fails_closed() {
+    let root = tmp_dir("empty_profiles");
+    let (repo, _) = setup_c_repo(&root);
+    let orig_c = fs::read_to_string(repo.join("src/math.c")).unwrap();
+
+    // Probe-only manifest with ZERO profiles (no dummy noop profile required!)
+    let probe_only_manifest = root.join("probe_only.json");
+    fs::write(
+        &probe_only_manifest,
+        r#"{
+  "schema_version": 1,
+  "project": "probe-only-c",
+  "kind": "c",
+  "writable_paths": ["src/"],
+  "read_only_paths": ["src/policy.h", "src/math.h"],
+  "profiles": []
+}"#,
+    )
+    .unwrap();
+
+    // 1. Agent introduces signed overflow UB -> probe fails closed and blocks apply!
+    let bad_cmd = r#"cat > src/math.c <<'EOF'
+#include "math.h"
+int32_t safe_ceil(int32_t a, int32_t b) {
+    if (a < 0 || b <= 0) return -1;
+    if (a == 0) return 0;
+    return (a + b - 1) / b;
+}
+EOF
+"#;
+    let (c_bad, out_bad, err_bad) = run_verso(&[
+        "run",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--manifest",
+        probe_only_manifest.to_str().unwrap(),
+        "--probe",
+        "--probe-strict",
+        "--apply",
+        "--",
+        "/bin/sh",
+        "-c",
+        bad_cmd,
+    ]);
+    assert_ne!(
+        c_bad, 0,
+        "probe-only manifest MUST reject UB edit!\nstdout:\n{out_bad}\nstderr:\n{err_bad}"
+    );
+    assert!(out_bad.contains("profiles: none"), "{out_bad}");
+    assert!(out_bad.contains("[FAULT] c"), "{out_bad}");
+    assert_eq!(fs::read_to_string(repo.join("src/math.c")).unwrap(), orig_c);
+
+    // 2. Clean agent edit passes scope + probe and applies cleanly!
+    let good_cmd = r#"cat > src/math.c <<'EOF'
+#include "math.h"
+int32_t safe_ceil(int32_t a, int32_t b) {
+    if (a < 0 || b <= 0) return -1;
+    if (a == 0) return 0;
+    return (a - 1) / b + 1; /* verified clean */
+}
+EOF
+"#;
+    let (c_ok, out_ok, err_ok) = run_verso(&[
+        "run",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--manifest",
+        probe_only_manifest.to_str().unwrap(),
+        "--probe",
+        "--probe-strict",
+        "--apply",
+        "--",
+        "/bin/sh",
+        "-c",
+        good_cmd,
+    ]);
+    assert_eq!(
+        c_ok, 0,
+        "probe-only manifest MUST accept clean edit!\nstdout:\n{out_ok}\nstderr:\n{err_ok}"
+    );
+    assert!(out_ok.contains("profiles: none"), "{out_ok}");
+    assert!(out_ok.contains("[PASS] c"), "{out_ok}");
+    assert!(fs::read_to_string(repo.join("src/math.c"))
+        .unwrap()
+        .contains("verified clean"));
 
     let _ = fs::remove_dir_all(&root);
 }

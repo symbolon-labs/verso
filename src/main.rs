@@ -1,4 +1,4 @@
-//! VERSO CLI v0.8.0: OS-sandboxed agent cage & builds, fail-closed 5-language synthesis, transactional rollback apply, HMAC-SHA256 receipts, stateful ddmin, bdiff & SARIF/HTML.
+//! VERSO CLI v0.8.1: allowlist OS-sandboxed agent cage & builds (read/write/net/env), fail-closed 5-language synthesis, transactional rollback apply, HMAC-SHA256 receipts, stateful ddmin, bdiff & SARIF/HTML.
 
 mod bdiff;
 mod cage;
@@ -45,7 +45,7 @@ use std::process::ExitCode;
 
 fn usage() {
     eprintln!(
-        "verso 0.8.0 — Host-owned OS-sandboxed verification gate, fail-closed 5-language synthesis, transactional apply & HMAC receipts (Symbolon Labs)\n\
+        "verso 0.8.1 — Host-owned OS-sandboxed verification gate, fail-closed 5-language synthesis, transactional apply & HMAC receipts (Symbolon Labs)\n\
          \n\
          USAGE:\n\
          \tverso demo\n\
@@ -53,7 +53,7 @@ fn usage() {
          \tverso init [--repo <dir>] [--kind <c|rust>] [--project <name>] [--out <verso.json>]\n\
          \tverso probe (--files <f1> [f2 ...] [-I <inc> ...] [--cc <auto|clang|zig|dual>] [--repro <out.c>] | --repo <dir> --rust --files <rel...> [--target-dir <dir>]) [--sarif <out.sarif>] [--html <out.html>] [--json]\n\
          \tverso bdiff (--old <old.c|cpp|py|zig> --new <new.c|cpp|py|zig> [-I <inc> ...] [--cc <auto|clang|zig|dual>] | --repo <dir> (--git | --staged | --overlay <dir> | --patch <file> | --candidate <dir>) [-I <inc> ...] [--target-dir <dir>]) [--html <out.html>] [--json]\n\
-         \tverso run --repo <dir> --manifest <verso.json> [--probe] [--probe-strict] [--agent-net | --unsandboxed-agent] [--apply] [--sign-key <path>] [--receipt <out.json>] [--sarif <out.sarif>] [--html <out.html>] [--target-dir <dir>] [--json] -- <cmd...>\n\
+         \tverso run --repo <dir> --manifest <verso.json> [--probe] [--probe-strict] [--agent-net | --unsandboxed-agent] [--agent-read <dir> ...] [--agent-env <VAR> ...] [--apply] [--sign-key <path>] [--receipt <out.json>] [--sarif <out.sarif>] [--html <out.html>] [--target-dir <dir>] [--json] -- <cmd...>\n\
          \tverso check --repo <dir> --manifest <verso.json>\n\
          \t            (--git | --staged | --overlay <dir> | --patch <file> | --candidate <dir>)\n\
          \t            [--sign-key <path>] [--receipt <out.json>] [--sarif <out.sarif>] [--html <out.html>] [--apply] [--target-dir <cargo_target>] [--json]\n\
@@ -441,6 +441,11 @@ fn main() -> ExitCode {
             } else {
                 AgentIsolation::OsSandboxNoNet
             };
+            let agent_reads: Vec<PathBuf> = all_flag_vals(opts, "--agent-read")
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+            let agent_envs = all_flag_vals(opts, "--agent-env");
             let apply = has_flag(opts, "--apply");
             let json_mode = has_flag(opts, "--json");
             let receipt_out = flag_val(opts, "--receipt");
@@ -463,6 +468,8 @@ fn main() -> ExitCode {
                 enable_probe,
                 probe_strict,
                 isolation,
+                &agent_reads,
+                &agent_envs,
                 apply,
                 target_dir.as_deref(),
                 sign_key.as_deref(),

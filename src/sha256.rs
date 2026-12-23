@@ -162,6 +162,53 @@ pub fn hash_bytes(data: &[u8]) -> String {
     h.finalize_hex()
 }
 
+/// RFC 2104 HMAC-SHA256 returning raw 32-byte authentication tag.
+pub fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let mut kh = Sha256::new();
+        kh.update(key);
+        let digest = kh.finalize();
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut i_key_pad = [0x36u8; 64];
+    let mut o_key_pad = [0x5cu8; 64];
+    for i in 0..64 {
+        i_key_pad[i] ^= k_block[i];
+        o_key_pad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(&i_key_pad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&o_key_pad);
+    outer.update(&inner_hash);
+    outer.finalize()
+}
+
+/// RFC 2104 HMAC-SHA256 returning lowercase 64-character hex string.
+pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    to_hex(&hmac_sha256_bytes(key, msg))
+}
+
+/// Constant-time byte slice equality (resists timing side channels on MAC checks).
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn hash_file(path: &Path) -> io::Result<String> {
     let mut f = File::open(path)?;
     let mut h = Sha256::new();
@@ -194,5 +241,43 @@ mod tests {
             hash_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn rfc4231_hmac_sha256_vectors() {
+        // Test Case 1
+        assert_eq!(
+            hmac_sha256_hex(&[0x0bu8; 20], b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // Test Case 2
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Test Case 3
+        assert_eq!(
+            hmac_sha256_hex(&[0xaau8; 20], &[0xddu8; 50]),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        );
+        // Test Case 6 (key > 64 bytes -> hashed first)
+        assert_eq!(
+            hmac_sha256_hex(
+                &[0xaau8; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        // Test Case 7 (key > 64 bytes + long message)
+        assert_eq!(
+            hmac_sha256_hex(
+                &[0xaau8; 131],
+                b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+            ),
+            "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+        );
+        assert!(ct_eq(b"abcdef", b"abcdef"));
+        assert!(!ct_eq(b"abcdef", b"abcdeg"));
+        assert!(!ct_eq(b"abcdef", b"abcde"));
     }
 }

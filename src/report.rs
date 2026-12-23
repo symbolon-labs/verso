@@ -77,7 +77,7 @@ fn sarif_result_from_finding(f: &ProbeFinding, fallback_uri: &str) -> Json {
 fn wrap_sarif_runs(results: Vec<Json>) -> Json {
     let mut driver = BTreeMap::new();
     driver.insert("name".into(), Json::Str("verso".into()));
-    driver.insert("version".into(), Json::Str("0.7.0".into()));
+    driver.insert("version".into(), Json::Str("0.8.0".into()));
     driver.insert(
         "informationUri".into(),
         Json::Str("https://symbolon.dev/verso/".into()),
@@ -182,7 +182,7 @@ pre {{ margin:0; padding:14px; background:var(--bg); border:1px solid var(--line
 <header>
   <div>
     <h1>{title}</h1>
-    <div class="meta">VERSO v0.7.0 · Symbolon Labs · Offline Cryptographic Audit Report</div>
+    <div class="meta">VERSO v0.8.0 · Symbolon Labs · Offline Verification Audit Report</div>
   </div>
   <div class="badge {badge_cls}">{badge_text}</div>
 </header>

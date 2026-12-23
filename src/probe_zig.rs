@@ -543,7 +543,7 @@ fn synthesize_zig_driver(
 ) -> String {
     let mut code = String::new();
     code.push_str(
-        "// Auto-synthesized by verso v0.7.0 (zero-test Zig differential probe)\n\
+        "// Auto-synthesized by verso v0.8.0 (zero-test Zig differential probe)\n\
          const std = @import(\"std\");\n\
          extern \"c\" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;\n\
          extern \"c\" fn getenv(name: [*:0]const u8) ?[*:0]const u8;\n\n",

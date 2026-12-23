@@ -199,9 +199,19 @@ pub fn run_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    spawn_and_capture(proc, &cmd[0], start, timeout_secs, profile_tmp)
+}
+
+fn spawn_and_capture(
+    mut proc: Command,
+    cmd_label: &str,
+    start: Instant,
+    timeout_secs: u64,
+    profile_tmp: Option<PathBuf>,
+) -> Result<ExecResult, String> {
     let mut child = proc
         .spawn()
-        .map_err(|e| format!("failed to spawn '{}': {e}", cmd[0]))?;
+        .map_err(|e| format!("failed to spawn '{cmd_label}': {e}"))?;
 
     let mut out_pipe = child.stdout.take().ok_or("missing stdout pipe")?;
     let mut err_pipe = child.stderr.take().ok_or("missing stderr pipe")?;
@@ -264,6 +274,220 @@ pub fn run_command(
         stdout,
         stderr,
     })
+}
+
+/// Generate a macOS Seatbelt `(deny default)` profile for multi-process workspace workloads
+/// (build-time compilation such as `cargo test --no-run` / `clang`, or caged agent execution).
+/// Writes are strictly confined to `writable_dirs`; `deny_paths` (e.g. live repo) are explicitly blocked.
+fn build_workspace_seatbelt_profile(
+    writable_dirs: &[PathBuf],
+    extra_read_dirs: &[PathBuf],
+    deny_paths: &[PathBuf],
+    allow_network: bool,
+) -> String {
+    let mut reads = String::new();
+    let mut writes = String::new();
+    let mut denies = String::new();
+
+    if let Ok(home) = std::env::var("HOME") {
+        let hp = PathBuf::from(&home);
+        for sub in [".rustup", ".cargo", ".cache/zig"] {
+            let p = hp.join(sub);
+            if let Ok(cp) = fs::canonicalize(&p) {
+                reads.push_str(&format!(
+                    "    (subpath \"{}\")\n",
+                    seat_escape(&cp.to_string_lossy())
+                ));
+            }
+        }
+    }
+    for dir in extra_read_dirs {
+        let cp = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        reads.push_str(&format!(
+            "    (subpath \"{}\")\n",
+            seat_escape(&cp.to_string_lossy())
+        ));
+    }
+    for dir in writable_dirs {
+        let cp = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        let esc = seat_escape(&cp.to_string_lossy());
+        reads.push_str(&format!("    (subpath \"{esc}\")\n"));
+        writes.push_str(&format!("    (subpath \"{esc}\")\n"));
+    }
+    for dp in deny_paths {
+        let cp = fs::canonicalize(dp).unwrap_or_else(|_| dp.clone());
+        // Never deny an ancestor of a writable dir
+        let overlaps_w = writable_dirs.iter().any(|w| {
+            let cw = fs::canonicalize(w).unwrap_or_else(|_| w.clone());
+            cw.starts_with(&cp) || cp.starts_with(&cw)
+        });
+        if !overlaps_w {
+            let esc = seat_escape(&cp.to_string_lossy());
+            denies.push_str(&format!(
+                "(deny file-read* file-write* (subpath \"{esc}\"))\n"
+            ));
+        }
+    }
+    let net_rule = if allow_network {
+        "(allow network*)\n"
+    } else {
+        ""
+    };
+    format!(
+        "(version 1)\n\
+         (deny default)\n\
+         (allow process*)\n\
+         (allow sysctl-read)\n\
+         (allow mach-lookup)\n\
+         (allow ipc-posix-shm*)\n\
+         (allow signal (target self))\n\
+         (allow signal (target children))\n\
+         {net_rule}\
+         (allow file-read-metadata)\n\
+         (allow file-read* file-map-executable\n\
+             (literal \"/\")\n\
+             (literal \"/private\")\n\
+             (literal \"/private/tmp\")\n\
+             (literal \"/tmp\")\n\
+             (literal \"/var\")\n\
+             (literal \"/private/var\")\n\
+             (subpath \"/usr\")\n\
+             (subpath \"/bin\")\n\
+             (subpath \"/sbin\")\n\
+             (subpath \"/System\")\n\
+             (subpath \"/Library\")\n\
+             (subpath \"/private/etc\")\n\
+             (subpath \"/private/preboot\")\n\
+             (subpath \"/private/var/db\")\n\
+             (subpath \"/opt/homebrew\")\n\
+             (subpath \"/usr/local\")\n\
+             (regex #\"^/Applications/Xcode[^/]*\\.app\")\n\
+             (literal \"/dev/null\")\n\
+             (literal \"/dev/urandom\")\n\
+             (literal \"/dev/zero\")\n\
+             (literal \"/dev/random\")\n\
+         {reads})\n\
+         (allow file-write*\n\
+             (literal \"/dev/null\")\n\
+         {writes})\n\
+         {denies}"
+    )
+}
+
+/// Execute a multi-process workspace workload (build step or caged agent) inside an OS sandbox
+/// (macOS Seatbelt `(deny default)` or Linux `bwrap`), restricting ALL filesystem writes to
+/// `writable_dirs`, blocking `deny_paths` (such as the live repository), and blocking network
+/// unless `allow_network == true`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_workspace_sandboxed(
+    cmd: &[String],
+    cwd: &Path,
+    writable_dirs: &[PathBuf],
+    extra_read_dirs: &[PathBuf],
+    deny_paths: &[PathBuf],
+    env_overrides: &BTreeMap<String, String>,
+    allow_network: bool,
+    timeout_secs: u64,
+) -> Result<ExecResult, String> {
+    if cmd.is_empty() {
+        return Err("empty command".into());
+    }
+    let start = Instant::now();
+    let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut canon_writable: Vec<PathBuf> = Vec::new();
+    for d in writable_dirs {
+        let _ = fs::create_dir_all(d);
+        canon_writable.push(fs::canonicalize(d).unwrap_or_else(|_| d.clone()));
+    }
+    let build_tmp = canon_writable.last().cloned().unwrap_or_else(|| canon_cwd.clone());
+
+    let mut profile_tmp: Option<PathBuf> = None;
+
+    let mut proc = if cfg!(target_os = "macos") {
+        let sb_text = build_workspace_seatbelt_profile(
+            &canon_writable,
+            extra_read_dirs,
+            deny_paths,
+            allow_network,
+        );
+        let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let sb_path = std::env::temp_dir().join(format!(
+            "verso-ws-sb-{}-{seq}.sb",
+            std::process::id(),
+        ));
+        fs::write(&sb_path, sb_text)
+            .map_err(|e| format!("failed to write workspace seatbelt profile: {e}"))?;
+        profile_tmp = Some(sb_path.clone());
+
+        let mut c = Command::new("/usr/bin/sandbox-exec");
+        c.arg("-f").arg(&sb_path).arg(&cmd[0]);
+        for a in &cmd[1..] {
+            c.arg(a);
+        }
+        c.current_dir(&canon_cwd)
+            .env("TMPDIR", &build_tmp);
+        for (k, v) in env_overrides {
+            c.env(k, v);
+        }
+        c
+    } else if cfg!(target_os = "linux") {
+        let mut c = Command::new("bwrap");
+        c.args(["--die-with-parent", "--new-session"]);
+        if !allow_network {
+            c.arg("--unshare-net");
+        }
+        c.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
+        // Mask common host credential directories read/write inside bwrap
+        if let Ok(home) = std::env::var("HOME") {
+            let hp = PathBuf::from(&home);
+            for secret_dir in [".ssh", ".aws", ".gnupg", ".config/gh"] {
+                let sp = hp.join(secret_dir);
+                if sp.is_dir() {
+                    let s = sp.to_string_lossy().into_owned();
+                    c.args(["--tmpfs", &s, "--remount-ro", &s]);
+                }
+            }
+        }
+        // Mask explicitly denied paths (e.g., live repository during builds and caged agent runs)
+        for dp in deny_paths {
+            let cp = fs::canonicalize(dp).unwrap_or_else(|_| dp.clone());
+            let overlaps_w = canon_writable
+                .iter()
+                .any(|w| w.starts_with(&cp) || cp.starts_with(w));
+            if !overlaps_w {
+                let ds = cp.to_string_lossy().into_owned();
+                if cp.is_dir() {
+                    c.args(["--tmpfs", &ds, "--remount-ro", &ds]);
+                } else if cp.is_file() {
+                    c.args(["--ro-bind", "/dev/null", &ds]);
+                }
+            }
+        }
+        // Bind ONLY approved writable directories read-write
+        for wd in &canon_writable {
+            let ws = wd.to_string_lossy().into_owned();
+            c.args(["--bind", &ws, &ws]);
+        }
+        let cwd_s = canon_cwd.to_string_lossy().into_owned();
+        c.args(["--chdir", &cwd_s, "--"]);
+        c.arg(&cmd[0]);
+        for a in &cmd[1..] {
+            c.arg(a);
+        }
+        c.env("TMPDIR", &build_tmp);
+        for (k, v) in env_overrides {
+            c.env(k, v);
+        }
+        c
+    } else {
+        return Err("OS workspace sandbox requires macOS (sandbox-exec) or Linux (bwrap)".into());
+    };
+
+    proc.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    spawn_and_capture(proc, &cmd[0], start, timeout_secs, profile_tmp)
 }
 
 /// Internal canary probe executed INSIDE the OS sandbox by `verify_canary()`.

@@ -1,4 +1,4 @@
-//! VERSO CLI v0.7.0: polyglot coverage-guided synthesis (C/C++/Rust/Python/Zig), 10x crash-ring fuzzer, zig cc/dual backend, stateful ddmin repro, bdiff, SARIF/HTML & agent cage.
+//! VERSO CLI v0.8.0: OS-sandboxed agent cage & builds, fail-closed 5-language synthesis, transactional rollback apply, HMAC-SHA256 receipts, stateful ddmin, bdiff & SARIF/HTML.
 
 mod bdiff;
 mod cage;
@@ -22,7 +22,7 @@ use bdiff::{
     bdiff_to_json, format_bdiff_report, run_bdiff_c_files, run_bdiff_py_files, run_bdiff_repo,
     run_bdiff_zig_files,
 };
-use cage::{format_cage_report, run_caged_agent};
+use cage::{format_cage_report, run_caged_agent, AgentIsolation};
 use demo::run_demo;
 use git::{install_pre_commit_hook, uninstall_pre_commit_hook};
 use manifest::VersoManifest;
@@ -33,7 +33,10 @@ use probe::{
 use probe_py::run_python_probe;
 use probe_zig::run_zig_probe;
 use report::{bdiff_to_html, check_to_html, check_to_sarif, probe_to_html, probe_to_sarif};
-use runner::{format_terminal_report, run_check, verify_receipt, CandidateSource};
+use runner::{
+    format_terminal_report, load_sign_key, run_check_with_key, verify_receipt_with_key,
+    CandidateSource,
+};
 use sandbox::{run_internal_canary, verify_canary};
 use std::env;
 use std::fs;
@@ -42,7 +45,7 @@ use std::process::ExitCode;
 
 fn usage() {
     eprintln!(
-        "verso 0.7.0 — Polyglot zero-test synthesis (C/C++/Rust/Python/Zig), 10x crash-ring fuzzer, zig cc/dual backend, stateful ddmin, bdiff, SARIF/HTML & agent cage (Symbolon Labs)\n\
+        "verso 0.8.0 — Host-owned OS-sandboxed verification gate, fail-closed 5-language synthesis, transactional apply & HMAC receipts (Symbolon Labs)\n\
          \n\
          USAGE:\n\
          \tverso demo\n\
@@ -50,14 +53,14 @@ fn usage() {
          \tverso init [--repo <dir>] [--kind <c|rust>] [--project <name>] [--out <verso.json>]\n\
          \tverso probe (--files <f1> [f2 ...] [-I <inc> ...] [--cc <auto|clang|zig|dual>] [--repro <out.c>] | --repo <dir> --rust --files <rel...> [--target-dir <dir>]) [--sarif <out.sarif>] [--html <out.html>] [--json]\n\
          \tverso bdiff (--old <old.c|cpp|py|zig> --new <new.c|cpp|py|zig> [-I <inc> ...] [--cc <auto|clang|zig|dual>] | --repo <dir> (--git | --staged | --overlay <dir> | --patch <file> | --candidate <dir>) [-I <inc> ...] [--target-dir <dir>]) [--html <out.html>] [--json]\n\
-         \tverso run --repo <dir> --manifest <verso.json> [--probe] [--apply] [--receipt <out.json>] [--sarif <out.sarif>] [--html <out.html>] [--target-dir <dir>] [--json] -- <cmd...>\n\
+         \tverso run --repo <dir> --manifest <verso.json> [--probe] [--probe-strict] [--agent-net | --unsandboxed-agent] [--apply] [--sign-key <path>] [--receipt <out.json>] [--sarif <out.sarif>] [--html <out.html>] [--target-dir <dir>] [--json] -- <cmd...>\n\
          \tverso check --repo <dir> --manifest <verso.json>\n\
          \t            (--git | --staged | --overlay <dir> | --patch <file> | --candidate <dir>)\n\
-         \t            [--receipt <out.json>] [--sarif <out.sarif>] [--html <out.html>] [--apply] [--target-dir <cargo_target>] [--json]\n\
+         \t            [--sign-key <path>] [--receipt <out.json>] [--sarif <out.sarif>] [--html <out.html>] [--apply] [--target-dir <cargo_target>] [--json]\n\
          \tverso hook install --repo <dir> [--manifest <verso.json>] [--force]\n\
          \tverso hook uninstall --repo <dir>\n\
-         \tverso mcp --repo <dir> --manifest <verso.json> [--allow-apply] [--receipt-dir <dir>] [--target-dir <dir>]\n\
-         \tverso verify-receipt <receipt.json> [--manifest <verso.json>] [--repo <dir>]\n"
+         \tverso mcp --repo <dir> --manifest <verso.json> [--allow-apply] [--sign-key <path>] [--receipt-dir <dir>] [--target-dir <dir>]\n\
+         \tverso verify-receipt <receipt.json> [--manifest <verso.json>] [--repo <dir>] [--sign-key <path>]\n"
     );
 }
 
@@ -424,20 +427,45 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             let enable_probe = has_flag(opts, "--probe");
+            let probe_strict = has_flag(opts, "--probe-strict");
+            let agent_net = has_flag(opts, "--agent-net");
+            let unsandboxed_agent = has_flag(opts, "--unsandboxed-agent");
+            if agent_net && unsandboxed_agent {
+                eprintln!("error: --agent-net and --unsandboxed-agent are mutually exclusive");
+                return ExitCode::from(2);
+            }
+            let isolation = if unsandboxed_agent {
+                AgentIsolation::WorkspaceCopyUnsandboxed
+            } else if agent_net {
+                AgentIsolation::OsSandboxWithNet
+            } else {
+                AgentIsolation::OsSandboxNoNet
+            };
             let apply = has_flag(opts, "--apply");
             let json_mode = has_flag(opts, "--json");
             let receipt_out = flag_val(opts, "--receipt");
             let sarif_out = flag_val(opts, "--sarif");
             let html_out = flag_val(opts, "--html");
             let target_dir = flag_val(opts, "--target-dir").map(PathBuf::from);
+            let sign_key_path = flag_val(opts, "--sign-key").map(PathBuf::from);
+            let sign_key = match load_sign_key(sign_key_path.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
 
             match run_caged_agent(
                 Path::new(&repo),
                 Path::new(&manifest),
                 agent_cmd,
                 enable_probe,
+                probe_strict,
+                isolation,
                 apply,
                 target_dir.as_deref(),
+                sign_key.as_deref(),
             ) {
                 Ok(out) => {
                     let pretty = out.check.receipt_json.to_pretty();
@@ -503,13 +531,22 @@ fn main() -> ExitCode {
             let sarif_out = flag_val(sub, "--sarif");
             let html_out = flag_val(sub, "--html");
             let target_dir = flag_val(sub, "--target-dir").map(PathBuf::from);
+            let sign_key_path = flag_val(sub, "--sign-key").map(PathBuf::from);
+            let sign_key = match load_sign_key(sign_key_path.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
 
-            match run_check(
+            match run_check_with_key(
                 Path::new(&repo),
                 Path::new(&manifest),
                 &source,
                 apply,
                 target_dir.as_deref(),
+                sign_key.as_deref(),
             ) {
                 Ok(out) => {
                     let pretty = out.receipt_json.to_pretty();
@@ -609,12 +646,21 @@ fn main() -> ExitCode {
             let allow_apply = has_flag(sub, "--allow-apply");
             let receipt_dir = flag_val(sub, "--receipt-dir").map(PathBuf::from);
             let target_dir = flag_val(sub, "--target-dir").map(PathBuf::from);
+            let sign_key_path = flag_val(sub, "--sign-key").map(PathBuf::from);
+            let sign_key = match load_sign_key(sign_key_path.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
             match serve_stdio(
                 Path::new(&repo),
                 Path::new(&manifest),
                 allow_apply,
                 receipt_dir.as_deref(),
                 target_dir.as_deref(),
+                sign_key.as_deref(),
             ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -631,7 +677,20 @@ fn main() -> ExitCode {
             let rpath = PathBuf::from(&args[2]);
             let mpath = flag_val(&args[3..], "--manifest").map(PathBuf::from);
             let repopath = flag_val(&args[3..], "--repo").map(PathBuf::from);
-            match verify_receipt(&rpath, mpath.as_deref(), repopath.as_deref()) {
+            let sign_key_path = flag_val(&args[3..], "--sign-key").map(PathBuf::from);
+            let sign_key = match load_sign_key(sign_key_path.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            match verify_receipt_with_key(
+                &rpath,
+                mpath.as_deref(),
+                repopath.as_deref(),
+                sign_key.as_deref(),
+            ) {
                 Ok(msg) => {
                     println!("RECEIPT VALID: {msg}");
                     ExitCode::SUCCESS

@@ -1,6 +1,6 @@
 [package]
 name = "verso-gate"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Host-owned execution and verification gate for coding-agent patches (Symbolon Labs VERSO)"
 license = "MIT"

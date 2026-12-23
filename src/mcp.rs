@@ -11,7 +11,7 @@ use crate::manifest::VersoManifest;
 use crate::probe::{format_probe_report, run_c_probe, run_rust_probe};
 use crate::probe_py::run_python_probe;
 use crate::probe_zig::run_zig_probe;
-use crate::runner::{format_terminal_report, run_check, CandidateSource};
+use crate::runner::{format_terminal_report, run_check_with_key, CandidateSource};
 use crate::sandbox::verify_canary;
 use crate::scope::normalize_rel;
 use std::collections::BTreeMap;
@@ -317,6 +317,7 @@ fn handle_bdiff(repo: &Path, args: &Json, target_dir: Option<&Path>) -> Json {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_patch(
     repo: &Path,
     manifest: &Path,
@@ -325,6 +326,7 @@ fn handle_patch(
     allow_apply: bool,
     receipt_dir: Option<&Path>,
     target_dir: Option<&Path>,
+    sign_key: Option<&[u8]>,
 ) -> Json {
     if apply && !allow_apply {
         return tool_result(
@@ -343,7 +345,7 @@ fn handle_patch(
 
     let res = (|| -> Result<Json, String> {
         let source = stage_candidate_from_args(&tmp, args)?;
-        let out = run_check(repo, manifest, &source, apply, target_dir)?;
+        let out = run_check_with_key(repo, manifest, &source, apply, target_dir, sign_key)?;
         if let Some(rdir) = receipt_dir {
             let _ = fs::create_dir_all(rdir);
             let rpath = rdir.join(format!("{}.json", out.receipt_sha256));
@@ -370,6 +372,7 @@ pub fn serve_stdio(
     allow_apply: bool,
     receipt_dir: Option<&Path>,
     target_dir: Option<&Path>,
+    sign_key: Option<&[u8]>,
 ) -> Result<(), String> {
     let canon_repo = fs::canonicalize(repo)
         .map_err(|e| format!("invalid repo {}: {e}", repo.display()))?;
@@ -409,7 +412,7 @@ pub fn serve_stdio(
                 caps.insert("tools".into(), Json::Obj(BTreeMap::new()));
                 let mut info = BTreeMap::new();
                 info.insert("name".into(), Json::Str("verso".into()));
-                info.insert("version".into(), Json::Str("0.7.0".into()));
+                info.insert("version".into(), Json::Str("0.8.0".into()));
                 let mut res = BTreeMap::new();
                 res.insert("protocolVersion".into(), Json::Str("2024-11-05".into()));
                 res.insert("capabilities".into(), Json::Obj(caps));
@@ -453,6 +456,7 @@ pub fn serve_stdio(
                         allow_apply,
                         receipt_dir,
                         target_dir,
+                        sign_key,
                     ),
                     "verso_apply_patch" => handle_patch(
                         &canon_repo,
@@ -462,6 +466,7 @@ pub fn serve_stdio(
                         allow_apply,
                         receipt_dir,
                         target_dir,
+                        sign_key,
                     ),
                     other => tool_result(format!("unknown tool '{other}'"), true),
                 };

@@ -3,14 +3,48 @@
 use crate::git::{extract_head_tree, extract_staged_tree};
 use crate::json::Json;
 use crate::manifest::{BuildProfile, VersoManifest};
-use crate::sandbox::{run_command, verify_canary, CanaryResult};
+use crate::sandbox::{run_command, run_workspace_sandboxed, verify_canary, CanaryResult};
 use crate::scope::{evaluate_scope, normalize_rel, snapshot_tree, tree_digest, ScopeReport};
-use crate::sha256::{hash_bytes, Sha256};
+use crate::sha256::{ct_eq, hash_bytes, hmac_sha256_hex, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TX_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Load optional HMAC-SHA256 signing key from `--sign-key <path>` or `VERSO_SIGN_KEY` env var.
+pub fn load_sign_key(key_path: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
+    if let Some(p) = key_path {
+        let raw = fs::read(p)
+            .map_err(|e| format!("failed to read signing key {}: {e}", p.display()))?;
+        let trimmed = trim_trailing_newlines(&raw);
+        if trimmed.is_empty() {
+            return Err(format!("signing key file {} is empty", p.display()));
+        }
+        return Ok(Some(trimmed.to_vec()));
+    }
+    if let Ok(env_k) = std::env::var("VERSO_SIGN_KEY") {
+        let trimmed = env_k.trim_end_matches(&['\r', '\n'][..]);
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.as_bytes().to_vec()));
+        }
+    }
+    Ok(None)
+}
+
+fn trim_trailing_newlines(mut b: &[u8]) -> &[u8] {
+    while let Some(&last) = b.last() {
+        if last == b'\n' || last == b'\r' {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
 
 #[derive(Debug, Clone)]
 pub enum CandidateSource {
@@ -30,6 +64,7 @@ pub enum CandidateSource {
 pub struct ProfileOutcome {
     pub name: String,
     pub sandbox: bool,
+    pub build_sandboxed: bool,
     pub sandboxed_binaries: usize,
     pub differential_group: Option<String>,
     pub build_exit: Option<i32>,
@@ -182,6 +217,8 @@ fn is_cargo_sandboxed_test(manifest: &VersoManifest, prof: &BuildProfile) -> boo
 fn run_cargo_sandboxed_profile(
     prof: &BuildProfile,
     stage_repo: &Path,
+    real_repo: &Path,
+    build_tmp: &Path,
     env_map: &BTreeMap<String, String>,
     reasons: &mut Vec<String>,
 ) -> Result<ProfileOutcome, String> {
@@ -232,7 +269,22 @@ fn run_cargo_sandboxed_profile(
         i += 1;
     }
 
-    let bres = run_command(&build_cmd, stage_repo, env_map, false, &[], prof.timeout_secs)?;
+    // Sandbox build-time execution (`cargo test --no-run`) inside OS Seatbelt / bwrap so
+    // untrusted build.rs scripts and proc-macros cannot write to host/live repo or open network.
+    let mut build_writable = vec![stage_repo.to_path_buf(), build_tmp.to_path_buf()];
+    if let Some(td_str) = env_map.get("CARGO_TARGET_DIR") {
+        build_writable.push(PathBuf::from(td_str));
+    }
+    let bres = run_workspace_sandboxed(
+        &build_cmd,
+        stage_repo,
+        &build_writable,
+        &[],
+        &[real_repo.to_path_buf()],
+        env_map,
+        false,
+        prof.timeout_secs,
+    )?;
     let mut total_ms = bres.duration_ms;
     let mut timed_out = bres.timed_out;
 
@@ -244,6 +296,7 @@ fn run_cargo_sandboxed_profile(
         return Ok(ProfileOutcome {
             name: prof.name.clone(),
             sandbox: true,
+            build_sandboxed: true,
             sandboxed_binaries: 0,
             differential_group: prof.differential_group.clone(),
             build_exit: Some(bres.exit_code),
@@ -285,6 +338,7 @@ fn run_cargo_sandboxed_profile(
         return Ok(ProfileOutcome {
             name: prof.name.clone(),
             sandbox: true,
+            build_sandboxed: true,
             sandboxed_binaries: 0,
             differential_group: prof.differential_group.clone(),
             build_exit: Some(0),
@@ -347,6 +401,7 @@ fn run_cargo_sandboxed_profile(
     Ok(ProfileOutcome {
         name: prof.name.clone(),
         sandbox: true,
+        build_sandboxed: true,
         sandboxed_binaries: executables.len(),
         differential_group: prof.differential_group.clone(),
         build_exit: Some(0),
@@ -366,6 +421,17 @@ pub fn run_check(
     apply: bool,
     shared_target_dir: Option<&Path>,
 ) -> Result<CheckOutcome, String> {
+    run_check_with_key(repo_root, manifest_path, source, apply, shared_target_dir, None)
+}
+
+pub fn run_check_with_key(
+    repo_root: &Path,
+    manifest_path: &Path,
+    source: &CandidateSource,
+    apply: bool,
+    shared_target_dir: Option<&Path>,
+    sign_key: Option<&[u8]>,
+) -> Result<CheckOutcome, String> {
     let real_repo = fs::canonicalize(repo_root)
         .map_err(|e| format!("invalid repo path {}: {e}", repo_root.display()))?;
     let (manifest, manifest_raw) = VersoManifest::load(manifest_path)?;
@@ -376,9 +442,15 @@ pub fn run_check(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let stage_root = std::env::temp_dir().join(format!("verso-stage-{}-{nonce}", std::process::id()));
+    let seq = TX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_root = std::env::temp_dir().join(format!(
+        "verso-stage-{}-{nonce}-{seq}",
+        std::process::id()
+    ));
     fs::create_dir_all(&stage_root).map_err(|e| format!("failed to create staging root: {e}"))?;
     let stage_repo = stage_root.join("repo");
+    let build_tmp = stage_root.join("build-tmp");
+    let _ = fs::create_dir_all(&build_tmp);
     let git_base_dir = stage_root.join("git_head");
 
     let run_result = (|| -> Result<CheckOutcome, String> {
@@ -455,7 +527,14 @@ pub fn run_check(
                 }
 
                 if is_cargo_sandboxed_test(&manifest, prof) {
-                    let po = run_cargo_sandboxed_profile(prof, &stage_repo, &env_map, &mut reasons)?;
+                    let po = run_cargo_sandboxed_profile(
+                        prof,
+                        &stage_repo,
+                        &real_repo,
+                        &build_tmp,
+                        &env_map,
+                        &mut reasons,
+                    )?;
                     profile_outcomes.push(po);
                     continue;
                 }
@@ -467,16 +546,41 @@ pub fn run_check(
                 let mut final_stdout = Vec::new();
                 let mut final_stderr = Vec::new();
                 let mut passed = true;
+                let mut build_sandboxed = false;
 
                 if !prof.build_cmd.is_empty() {
-                    let bres = run_command(
-                        &prof.build_cmd,
-                        &stage_repo,
-                        &env_map,
-                        false,
-                        &[],
-                        prof.timeout_secs,
-                    )?;
+                    let bres = if prof.sandbox {
+                        build_sandboxed = true;
+                        let mut b_writable = vec![stage_repo.clone()];
+                        if let Some(td_str) = env_map.get("CARGO_TARGET_DIR") {
+                            b_writable.push(PathBuf::from(td_str));
+                        }
+                        b_writable.push(build_tmp.clone());
+                        let b_reads: Vec<PathBuf> = prof
+                            .sandbox_read_dirs
+                            .iter()
+                            .map(PathBuf::from)
+                            .collect();
+                        run_workspace_sandboxed(
+                            &prof.build_cmd,
+                            &stage_repo,
+                            &b_writable,
+                            &b_reads,
+                            std::slice::from_ref(&real_repo),
+                            &env_map,
+                            false,
+                            prof.timeout_secs,
+                        )?
+                    } else {
+                        run_command(
+                            &prof.build_cmd,
+                            &stage_repo,
+                            &env_map,
+                            false,
+                            &[],
+                            prof.timeout_secs,
+                        )?
+                    };
                     build_exit = Some(bres.exit_code);
                     total_ms += bres.duration_ms;
                     timed_out |= bres.timed_out;
@@ -525,6 +629,7 @@ pub fn run_check(
                 profile_outcomes.push(ProfileOutcome {
                     name: prof.name.clone(),
                     sandbox: prof.sandbox,
+                    build_sandboxed,
                     sandboxed_binaries: sb_bins,
                     differential_group: prof.differential_group.clone(),
                     build_exit,
@@ -608,6 +713,7 @@ pub fn run_check(
             accepted,
             &reasons,
             applied,
+            sign_key,
         );
 
         let changed_files = scope
@@ -635,30 +741,199 @@ pub fn run_check(
     run_result
 }
 
-fn apply_verified_changes(
+enum UndoOp {
+    RestoreFile { dst: PathBuf, backup: PathBuf },
+    RemoveCreated { dst: PathBuf },
+}
+
+enum StagedAction {
+    Replace {
+        dst: PathBuf,
+        staged_tmp: PathBuf,
+        backup: Option<PathBuf>,
+        rel: String,
+    },
+    Delete {
+        dst: PathBuf,
+        backup: PathBuf,
+        rel: String,
+    },
+}
+
+/// Journaled transactional multi-file patch application with automatic rollback.
+///
+/// Phase 1 backs up every affected target into a same-filesystem `.verso-tx-*` journal and
+/// pre-stages replacement temp files. Phase 2 commits renames/deletes while recording an undo log.
+/// If ANY step fails mid-patch, every previously applied change is rolled back byte-for-byte.
+pub(crate) fn apply_verified_changes(
     scope: &ScopeReport,
     stage_repo: &Path,
     base_root: &Path,
 ) -> Result<(), String> {
-    for ch in &scope.changes {
-        let dst = base_root.join(&ch.path);
-        match ch.status.as_str() {
-            "added" | "modified" => {
-                let src = stage_repo.join(&ch.path);
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    apply_verified_changes_impl(scope, stage_repo, base_root, None)
+}
+
+fn apply_verified_changes_impl(
+    scope: &ScopeReport,
+    stage_repo: &Path,
+    base_root: &Path,
+    fail_at_commit_idx: Option<usize>,
+) -> Result<(), String> {
+    if scope.changes.is_empty() {
+        return Ok(());
+    }
+    let tx_seq = TX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tx_dir = base_root.join(format!(".verso-tx-{}-{tx_seq}", std::process::id()));
+    fs::create_dir_all(&tx_dir)
+        .map_err(|e| format!("transactional apply failed to create journal: {e}"))?;
+
+    let mut staged_tmps: Vec<PathBuf> = Vec::new();
+    let mut actions: Vec<StagedAction> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+
+    // Phase 1: Backup originals and stage all replacement temp files before touching any live file
+    let phase1: Result<(), String> = (|| {
+        for (idx, ch) in scope.changes.iter().enumerate() {
+            let dst = base_root.join(&ch.path);
+            match ch.status.as_str() {
+                "added" | "modified" => {
+                    let src = stage_repo.join(&ch.path);
+                    let bytes =
+                        fs::read(&src).map_err(|e| format!("tx read {}: {e}", ch.path))?;
+                    if let Some(parent) = dst.parent() {
+                        if !parent.exists() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| format!("tx mkdir {}: {e}", ch.path))?;
+                            created_dirs.push(parent.to_path_buf());
+                        }
+                    }
+                    let backup = if dst.exists() {
+                        let bpath = tx_dir.join(format!("orig_{idx}"));
+                        let orig = fs::read(&dst)
+                            .map_err(|e| format!("tx backup {}: {e}", ch.path))?;
+                        fs::write(&bpath, &orig)
+                            .map_err(|e| format!("tx write backup {}: {e}", ch.path))?;
+                        Some(bpath)
+                    } else {
+                        None
+                    };
+                    let tmp_name = format!(
+                        ".{}.verso-stage-{}-{tx_seq}-{idx}",
+                        dst.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "file".into()),
+                        std::process::id()
+                    );
+                    let staged_tmp = dst
+                        .parent()
+                        .unwrap_or(base_root)
+                        .join(tmp_name);
+                    fs::write(&staged_tmp, &bytes)
+                        .map_err(|e| format!("tx stage {}: {e}", ch.path))?;
+                    staged_tmps.push(staged_tmp.clone());
+                    actions.push(StagedAction::Replace {
+                        dst,
+                        staged_tmp,
+                        backup,
+                        rel: ch.path.clone(),
+                    });
                 }
-                let tmp = dst.with_extension("verso-atomic-tmp");
-                let bytes = fs::read(&src).map_err(|e| format!("atomic read {}: {e}", ch.path))?;
-                fs::write(&tmp, &bytes).map_err(|e| format!("atomic stage {}: {e}", ch.path))?;
-                fs::rename(&tmp, &dst).map_err(|e| format!("atomic rename {}: {e}", ch.path))?;
+                "deleted" if dst.exists() => {
+                    let bpath = tx_dir.join(format!("orig_{idx}"));
+                    let orig = fs::read(&dst)
+                        .map_err(|e| format!("tx backup delete {}: {e}", ch.path))?;
+                    fs::write(&bpath, &orig)
+                        .map_err(|e| format!("tx write delete backup {}: {e}", ch.path))?;
+                    actions.push(StagedAction::Delete {
+                        dst,
+                        backup: bpath,
+                        rel: ch.path.clone(),
+                    });
+                }
+                _ => {}
             }
-            "deleted" if dst.exists() => {
-                fs::remove_file(&dst).map_err(|e| format!("delete {}: {e}", ch.path))?;
-            }
-            _ => {}
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = phase1 {
+        for t in &staged_tmps {
+            let _ = fs::remove_file(t);
+        }
+        for d in created_dirs.iter().rev() {
+            let _ = fs::remove_dir(d);
+        }
+        let _ = fs::remove_dir_all(&tx_dir);
+        return Err(format!("transactional apply aborted before commit: {err}"));
+    }
+
+    // Phase 2: Commit staged renames/deletes with ordered rollback log
+    let mut undo_log: Vec<UndoOp> = Vec::new();
+    let mut commit_err: Option<String> = None;
+
+    for (step_idx, action) in actions.into_iter().enumerate() {
+        if fail_at_commit_idx == Some(step_idx) {
+            commit_err = Some(format!("injected mid-patch commit fault at step {step_idx}"));
+            break;
+        }
+        match action {
+            StagedAction::Replace {
+                dst,
+                staged_tmp,
+                backup,
+                rel,
+            } => match fs::rename(&staged_tmp, &dst) {
+                Ok(()) => {
+                    if let Some(b) = backup {
+                        undo_log.push(UndoOp::RestoreFile { dst, backup: b });
+                    } else {
+                        undo_log.push(UndoOp::RemoveCreated { dst });
+                    }
+                }
+                Err(e) => {
+                    commit_err = Some(format!("tx rename {rel}: {e}"));
+                    break;
+                }
+            },
+            StagedAction::Delete { dst, backup, rel } => match fs::remove_file(&dst) {
+                Ok(()) => undo_log.push(UndoOp::RestoreFile { dst, backup }),
+                Err(e) => {
+                    commit_err = Some(format!("tx delete {rel}: {e}"));
+                    break;
+                }
+            },
         }
     }
+
+    if let Some(err) = commit_err {
+        // Phase 3: Roll back every already-committed file in reverse order
+        for op in undo_log.into_iter().rev() {
+            match op {
+                UndoOp::RestoreFile { dst, backup } => {
+                    if fs::rename(&backup, &dst).is_err() {
+                        if let Ok(bytes) = fs::read(&backup) {
+                            let _ = fs::write(&dst, &bytes);
+                        }
+                    }
+                }
+                UndoOp::RemoveCreated { dst } => {
+                    let _ = fs::remove_file(&dst);
+                }
+            }
+        }
+        for t in &staged_tmps {
+            let _ = fs::remove_file(t);
+        }
+        for d in created_dirs.iter().rev() {
+            let _ = fs::remove_dir(d);
+        }
+        let _ = fs::remove_dir_all(&tx_dir);
+        return Err(format!(
+            "transactional apply failed mid-patch and rolled back all changes: {err}"
+        ));
+    }
+
+    let _ = fs::remove_dir_all(&tx_dir);
     Ok(())
 }
 
@@ -748,6 +1023,7 @@ fn build_receipt(
     accepted: bool,
     reasons: &[String],
     applied: bool,
+    sign_key: Option<&[u8]>,
 ) -> (Json, String) {
     let mut body = BTreeMap::new();
     body.insert("receipt_version".into(), Json::Int(1));
@@ -825,6 +1101,7 @@ fn build_receipt(
         let mut pm = BTreeMap::new();
         pm.insert("name".into(), Json::Str(p.name.clone()));
         pm.insert("sandbox".into(), Json::Bool(p.sandbox));
+        pm.insert("build_sandboxed".into(), Json::Bool(p.build_sandboxed));
         pm.insert(
             "sandboxed_binaries".into(),
             Json::Int(p.sandboxed_binaries as i64),
@@ -873,15 +1150,45 @@ fn build_receipt(
 
     let canonical_body = Json::Obj(body.clone()).to_canonical();
     let receipt_sha256 = hash_bytes(canonical_body.as_bytes());
+    let mut auth = BTreeMap::new();
+    if let Some(key) = sign_key {
+        let key_id = hash_bytes(key)[..16].to_string();
+        let mac = hmac_sha256_hex(key, canonical_body.as_bytes());
+        auth.insert("scheme".into(), Json::Str("hmac-sha256".into()));
+        auth.insert("key_id".into(), Json::Str(key_id));
+        auth.insert("mac".into(), Json::Str(mac));
+    } else {
+        auth.insert(
+            "scheme".into(),
+            Json::Str("unauthenticated-sha256".into()),
+        );
+        auth.insert(
+            "note".into(),
+            Json::Str(
+                "integrity digest only; pass --sign-key or VERSO_SIGN_KEY for HMAC-SHA256 provenance"
+                    .into(),
+            ),
+        );
+    }
+    body.insert("auth".into(), Json::Obj(auth));
     body.insert("receipt_sha256".into(), Json::Str(receipt_sha256.clone()));
     (Json::Obj(body), receipt_sha256)
 }
 
-/// Independently verify receipt seal, manifest hash, and live repo state.
+/// Independently verify receipt seal, optional HMAC-SHA256 authentication, manifest hash, and live repo state.
 pub fn verify_receipt(
     receipt_path: &Path,
     manifest_path: Option<&Path>,
     repo_path: Option<&Path>,
+) -> Result<String, String> {
+    verify_receipt_with_key(receipt_path, manifest_path, repo_path, None)
+}
+
+pub fn verify_receipt_with_key(
+    receipt_path: &Path,
+    manifest_path: Option<&Path>,
+    repo_path: Option<&Path>,
+    sign_key: Option<&[u8]>,
 ) -> Result<String, String> {
     let raw = fs::read_to_string(receipt_path)
         .map_err(|e| format!("failed to read receipt {}: {e}", receipt_path.display()))?;
@@ -894,15 +1201,57 @@ pub fn verify_receipt(
         .remove("receipt_sha256")
         .and_then(|v| v.as_str().map(|s| s.to_string()))
         .ok_or_else(|| "receipt missing receipt_sha256".to_string())?;
+    let auth_val = obj.remove("auth");
 
-    let recomputed = hash_bytes(Json::Obj(obj.clone()).to_canonical().as_bytes());
-    if recomputed != claimed_seal {
+    let canonical_body = Json::Obj(obj.clone()).to_canonical();
+    let recomputed = hash_bytes(canonical_body.as_bytes());
+    if !ct_eq(recomputed.as_bytes(), claimed_seal.as_bytes()) {
         return Err(format!(
             "TAMPERED_RECEIPT: seal mismatch (claimed {claimed_seal}, computed {recomputed})"
         ));
     }
 
     let mut summary = vec![format!("seal=OK ({})", &claimed_seal[..12])];
+
+    if let Some(key) = sign_key {
+        let auth_obj = auth_val
+            .as_ref()
+            .and_then(|v| v.as_obj())
+            .ok_or_else(|| "INVALID_HMAC: receipt missing auth block".to_string())?;
+        let scheme = auth_obj
+            .get("scheme")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if scheme != "hmac-sha256" {
+            return Err(format!(
+                "INVALID_HMAC: receipt is not HMAC-signed (scheme={scheme})"
+            ));
+        }
+        let claimed_mac = auth_obj
+            .get("mac")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "INVALID_HMAC: receipt auth missing mac".to_string())?;
+        let expected_mac = hmac_sha256_hex(key, canonical_body.as_bytes());
+        if !ct_eq(expected_mac.as_bytes(), claimed_mac.as_bytes()) {
+            return Err("INVALID_HMAC: authentication tag mismatch (forged receipt or wrong key)".into());
+        }
+        let key_id = auth_obj
+            .get("key_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
+        summary.push(format!("auth=HMAC_OK ({key_id})"));
+    } else if let Some(scheme) = auth_val
+        .as_ref()
+        .and_then(|v| v.as_obj())
+        .and_then(|o| o.get("scheme"))
+        .and_then(|v| v.as_str())
+    {
+        if scheme == "hmac-sha256" {
+            summary.push("auth=HMAC_PRESENT_UNVERIFIED".into());
+        } else {
+            summary.push("auth=UNAUTHENTICATED_SHA256".into());
+        }
+    }
 
     let mut ignore_dirs = vec![
         ".git".to_string(),
@@ -957,4 +1306,172 @@ pub fn verify_receipt(
         .unwrap_or("UNKNOWN");
     summary.push(format!("verdict={verdict}"));
     Ok(summary.join(" | "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scope::FileChange;
+
+    fn mk_tmp(tag: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!(
+            "verso-tx-test-{tag}-{}-{nonce}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn has_tx_leftovers(dir: &Path) -> bool {
+        fn walk(p: &Path) -> bool {
+            if let Ok(rd) = fs::read_dir(p) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.contains(".verso-tx-") || name.contains(".verso-stage-") {
+                        return true;
+                    }
+                    if e.path().is_dir() && walk(&e.path()) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        walk(dir)
+    }
+
+    #[test]
+    fn transactional_apply_rolls_back_phase2_modify_delete_and_add_mid_commit() {
+        let root = mk_tmp("phase2");
+        let base = root.join("base");
+        let stage = root.join("stage");
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(stage.join("src")).unwrap();
+
+        fs::write(base.join("src/a.txt"), b"orig-a-v1\n").unwrap();
+        fs::write(base.join("src/b.txt"), b"orig-b-to-delete\n").unwrap();
+        fs::write(base.join("src/d.txt"), b"orig-d-v1\n").unwrap();
+
+        fs::write(stage.join("src/a.txt"), b"modified-a-v2\n").unwrap();
+        fs::write(stage.join("src/c.txt"), b"newly-added-c\n").unwrap();
+        fs::write(stage.join("src/d.txt"), b"modified-d-v2\n").unwrap();
+
+        let scope = ScopeReport {
+            base_tree_sha256: String::new(),
+            candidate_tree_sha256: String::new(),
+            patch_sha256: String::new(),
+            changes: vec![
+                FileChange {
+                    path: "src/a.txt".into(),
+                    status: "modified".into(),
+                    base_sha256: None,
+                    candidate_sha256: None,
+                    lines_added: 1,
+                    lines_removed: 1,
+                },
+                FileChange {
+                    path: "src/b.txt".into(),
+                    status: "deleted".into(),
+                    base_sha256: None,
+                    candidate_sha256: None,
+                    lines_added: 0,
+                    lines_removed: 1,
+                },
+                FileChange {
+                    path: "src/c.txt".into(),
+                    status: "added".into(),
+                    base_sha256: None,
+                    candidate_sha256: None,
+                    lines_added: 1,
+                    lines_removed: 0,
+                },
+                FileChange {
+                    path: "src/d.txt".into(),
+                    status: "modified".into(),
+                    base_sha256: None,
+                    candidate_sha256: None,
+                    lines_added: 1,
+                    lines_removed: 1,
+                },
+            ],
+            total_diff_lines: 5,
+            violations: Vec::new(),
+        };
+
+        // Fail at step 3 AFTER step 0 (modify a.txt), step 1 (delete b.txt), and step 2 (add c.txt)
+        // have all already committed to disk!
+        let err = apply_verified_changes_impl(&scope, &stage, &base, Some(3)).unwrap_err();
+        assert!(err.contains("rolled back"), "unexpected error: {err}");
+
+        assert_eq!(fs::read(base.join("src/a.txt")).unwrap(), b"orig-a-v1\n");
+        assert_eq!(
+            fs::read(base.join("src/b.txt")).unwrap(),
+            b"orig-b-to-delete\n"
+        );
+        assert!(
+            !base.join("src/c.txt").exists(),
+            "added file c.txt was not removed during rollback"
+        );
+        assert_eq!(fs::read(base.join("src/d.txt")).unwrap(), b"orig-d-v1\n");
+        assert!(
+            !has_tx_leftovers(&base),
+            "leftover .verso-tx-* or .verso-stage-* files remained after rollback"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transactional_apply_aborts_cleanly_in_phase1_with_no_residue() {
+        let root = mk_tmp("phase1");
+        let base = root.join("base");
+        let stage = root.join("stage");
+        fs::create_dir_all(base.join("src/blocker_dir")).unwrap();
+        fs::create_dir_all(stage.join("src")).unwrap();
+
+        fs::write(base.join("src/a.txt"), b"orig-a\n").unwrap();
+        fs::write(base.join("src/blocker_dir/keep.txt"), b"keep\n").unwrap();
+        fs::write(stage.join("src/a.txt"), b"new-a\n").unwrap();
+        // Stage tries to overwrite an existing directory with a regular file
+        fs::write(stage.join("src/blocker_dir"), b"file-over-dir\n").unwrap();
+
+        let scope = ScopeReport {
+            base_tree_sha256: String::new(),
+            candidate_tree_sha256: String::new(),
+            patch_sha256: String::new(),
+            changes: vec![
+                FileChange {
+                    path: "src/a.txt".into(),
+                    status: "modified".into(),
+                    base_sha256: None,
+                    candidate_sha256: None,
+                    lines_added: 1,
+                    lines_removed: 1,
+                },
+                FileChange {
+                    path: "src/blocker_dir".into(),
+                    status: "modified".into(),
+                    base_sha256: None,
+                    candidate_sha256: None,
+                    lines_added: 1,
+                    lines_removed: 0,
+                },
+            ],
+            total_diff_lines: 3,
+            violations: Vec::new(),
+        };
+
+        let err = apply_verified_changes(&scope, &stage, &base).unwrap_err();
+        assert!(err.contains("aborted before commit"), "unexpected error: {err}");
+        assert_eq!(fs::read(base.join("src/a.txt")).unwrap(), b"orig-a\n");
+        assert!(base.join("src/blocker_dir/keep.txt").is_file());
+        assert!(!has_tx_leftovers(&base));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

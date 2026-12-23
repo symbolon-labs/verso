@@ -483,7 +483,7 @@ fn mcp_stdio_server_enforces_agent_boundary_end_to_end() {
 
     // 1. Initialize & list tools
     let r_init = rpc(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
-    assert!(r_init.contains("\"name\":\"verso\"") && r_init.contains("\"version\":\"0.7.0\""), "{r_init}");
+    assert!(r_init.contains("\"name\":\"verso\"") && r_init.contains("\"version\":\"0.8.0\""), "{r_init}");
 
     let r_list = rpc(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
     assert!(

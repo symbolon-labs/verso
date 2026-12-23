@@ -4,7 +4,7 @@
 //! transparent caged-agent `verso run --apply` with cryptographic receipt verification.
 
 use crate::bdiff::{format_bdiff_report, run_bdiff_c_files};
-use crate::cage::{format_cage_report, run_caged_agent};
+use crate::cage::{format_cage_report, run_caged_agent, AgentIsolation};
 use crate::probe::{format_probe_report, run_c_probe, CcBackend};
 use crate::runner::{format_terminal_report, run_check, verify_receipt, CandidateSource};
 use std::fs;
@@ -100,7 +100,7 @@ int main(void) {
         .map_err(|e| e.to_string())?;
 
         println!("========================================================================");
-        println!("VERSO v0.7.0 LIVE DEMO — Polyglot cov-guided synthesis, 10x ring fuzzer, zig cc/Zig probe, stateful ddmin, OS cage");
+        println!("VERSO v0.8.0 LIVE DEMO — OS-sandboxed agent cage & builds, fail-closed synthesis, transactional apply, HMAC receipts");
         println!("========================================================================\n");
 
         // Case 1: Read-only security header edit (BW.30 C09)
@@ -177,7 +177,17 @@ int main(void) {
             "-c".to_string(),
             "cat > src/chunk.c <<'EOF'\n#include \"chunk.h\"\nint32_t wire_chunk_pages(int32_t n_bytes, int32_t page_size) {\n    if (n_bytes < 0 || page_size <= 0) return -1;\n    if (n_bytes == 0) return 0;\n    return (n_bytes - 1) / page_size + 1;\n}\nEOF\n".to_string(),
         ];
-        let cage = run_caged_agent(&repo, &manifest, &agent_cmd, true, true, None)?;
+        let cage = run_caged_agent(
+            &repo,
+            &manifest,
+            &agent_cmd,
+            true,
+            false,
+            AgentIsolation::OsSandboxNoNet,
+            true,
+            None,
+            None,
+        )?;
         println!("{}", format_cage_report(&cage));
         if !cage.accepted || !cage.applied {
             return Err("demo case 5 caged run should have accepted and applied cleanly".into());

@@ -182,9 +182,12 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+const MAX_DEPTH: usize = 128;
+
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -332,11 +335,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<Json, ParseError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(ParseError("JSON nesting depth limit exceeded".into()));
+        }
+        self.depth += 1;
         self.next(); // '['
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.next();
+            self.depth -= 1;
             return Ok(Json::Arr(items));
         }
         loop {
@@ -344,18 +352,26 @@ impl<'a> Parser<'a> {
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,
-                Some(b']') => return Ok(Json::Arr(items)),
+                Some(b']') => {
+                    self.depth -= 1;
+                    return Ok(Json::Arr(items));
+                }
                 _ => return Err(ParseError(format!("expected ',' or ']' at {}", self.pos))),
             }
         }
     }
 
     fn parse_object(&mut self) -> Result<Json, ParseError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(ParseError("JSON nesting depth limit exceeded".into()));
+        }
+        self.depth += 1;
         self.next(); // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.next();
+            self.depth -= 1;
             return Ok(Json::Obj(map));
         }
         loop {
@@ -370,7 +386,10 @@ impl<'a> Parser<'a> {
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,
-                Some(b'}') => return Ok(Json::Obj(map)),
+                Some(b'}') => {
+                    self.depth -= 1;
+                    return Ok(Json::Obj(map));
+                }
                 _ => return Err(ParseError(format!("expected ',' or '}}' at {}", self.pos))),
             }
         }
@@ -381,6 +400,7 @@ pub fn parse(input: &str) -> Result<Json, ParseError> {
     let mut p = Parser {
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = p.parse_value()?;
     p.skip_ws();
@@ -401,5 +421,36 @@ mod tests {
         let canon = v.to_canonical();
         assert_eq!(canon, r#"{"a":{"z":-42},"b":[1,true,null,"hi\n\"there\""]}"#);
         assert_eq!(parse(&canon).unwrap(), v);
+    }
+
+    #[test]
+    fn adversarial_malformed_and_deep_nesting_never_panic() {
+        // Deeply nested arrays/objects must fail cleanly without stack overflow
+        let deep_arr = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+        let err = parse(&deep_arr).unwrap_err();
+        assert!(err.0.contains("depth"), "unexpected error: {}", err.0);
+
+        let deep_obj = format!("{}{}", "{\"a\":".repeat(500), "1".to_string() + &"}".repeat(500));
+        assert!(parse(&deep_obj).is_err());
+
+        for bad in [
+            "",
+            "   ",
+            "\"unterminated",
+            "\"bad\\xescape\"",
+            "\"\\uD800\"",
+            "\"\\u12\"",
+            "\"raw\nnewline\"",
+            "{\"k\": 1,}",
+            "[1, 2,]",
+            "-",
+            "999999999999999999999999999999999999",
+            "{} trailing",
+            "tru",
+            "fals",
+            "nul",
+        ] {
+            assert!(parse(bad).is_err(), "expected error for input: {bad:?}");
+        }
     }
 }

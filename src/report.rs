@@ -80,7 +80,7 @@ fn wrap_sarif_runs(results: Vec<Json>) -> Json {
     driver.insert("version".into(), Json::Str("0.8.1".into()));
     driver.insert(
         "informationUri".into(),
-        Json::Str("https://symbolon.dev/verso/".into()),
+        Json::Str("https://symbolonlabs.com/verso".into()),
     );
     let mut tool = BTreeMap::new();
     tool.insert("driver".into(), Json::Obj(driver));

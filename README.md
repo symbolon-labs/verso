@@ -91,6 +91,6 @@ verso mcp --repo ./myrepo --manifest ./myrepo/verso.json --allow-apply --sign-ke
 
 ## Research & Full Evidence
 
-See the full 25-study program write-up (`BW.06`–`BW.30`) at [symbolon.dev/verso/](https://symbolon.dev/verso/) (or [voidwest.dev](https://voidwest.dev)).
+See the full 25-study program write-up (`BW.06`–`BW.30`) at [symbolonlabs.com/verso](https://symbolonlabs.com/verso) (or [voidwest.dev](https://voidwest.dev)).
 
 MIT License · Symbolon Labs

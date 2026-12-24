@@ -865,6 +865,10 @@ int32_t safe_ceil(int32_t a, int32_t b) {
 }
 EOF
 "#;
+    let key_file = root.join("probe_only.key");
+    fs::write(&key_file, "probe-only-hmac-key-v081\n").unwrap();
+    let bad_rec = root.join("bad_probe_receipt.json");
+
     let (c_bad, out_bad, err_bad) = run_verso(&[
         "run",
         "--repo",
@@ -873,6 +877,10 @@ EOF
         probe_only_manifest.to_str().unwrap(),
         "--probe",
         "--probe-strict",
+        "--sign-key",
+        key_file.to_str().unwrap(),
+        "--receipt",
+        bad_rec.to_str().unwrap(),
         "--apply",
         "--",
         "/bin/sh",
@@ -886,6 +894,29 @@ EOF
     assert!(out_bad.contains("profiles: none"), "{out_bad}");
     assert!(out_bad.contains("[FAULT] c"), "{out_bad}");
     assert_eq!(fs::read_to_string(repo.join("src/math.c")).unwrap(), orig_c);
+    // Receipt itself MUST reflect REJECT and PROBE_FAULT (never ACCEPT on probe failure!)
+    let bad_rec_txt = fs::read_to_string(&bad_rec).unwrap();
+    assert!(
+        bad_rec_txt.contains("\"verdict\": \"REJECT\"")
+            && bad_rec_txt.contains("\"applied\": false")
+            && bad_rec_txt.contains("PROBE_FAULT:c:"),
+        "probe failure receipt must seal REJECT + PROBE_FAULT:\n{bad_rec_txt}"
+    );
+    let (c_vr, out_vr, err_vr) = run_verso(&[
+        "verify-receipt",
+        bad_rec.to_str().unwrap(),
+        "--manifest",
+        probe_only_manifest.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--sign-key",
+        key_file.to_str().unwrap(),
+    ]);
+    assert_eq!(c_vr, 0, "probe-reject receipt verify failed: {out_vr}\n{err_vr}");
+    assert!(
+        out_vr.contains("auth=HMAC_OK") && out_vr.contains("verdict=REJECT"),
+        "{out_vr}"
+    );
 
     // 2. Clean agent edit passes scope + probe and applies cleanly!
     let good_cmd = r#"cat > src/math.c <<'EOF'

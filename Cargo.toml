@@ -2,8 +2,14 @@
 name = "verso-gate"
 version = "0.8.1"
 edition = "2021"
-description = "Host-owned execution and verification gate for coding-agent patches (Symbolon Labs VERSO)"
+description = "Host-owned execution and verification gate, 5-language zero-test differential prober, and OS-sandboxed agent cage (Symbolon Labs VERSO)"
 license = "MIT"
+repository = "https://github.com/symbolon-labs/verso"
+homepage = "https://symbolonlabs.com/verso"
+readme = "README.md"
+keywords = ["security", "verification", "sandbox", "fuzzing", "agents"]
+categories = ["command-line-utilities", "development-tools::testing"]
+include = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE"]
 
 [[bin]]
 name = "verso"

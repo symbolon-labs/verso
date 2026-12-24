@@ -11,7 +11,7 @@ use crate::probe::{format_probe_report, run_c_probe, run_rust_probe, ProbeReport
 use crate::probe_py::run_python_probe;
 use crate::probe_zig::run_zig_probe;
 use crate::runner::{
-    copy_tree, format_terminal_report, run_check_with_key, CandidateSource, CheckOutcome,
+    copy_tree, format_terminal_report, run_check_with_options, CandidateSource, CheckOutcome,
 };
 use crate::sandbox::run_workspace_sandboxed;
 use crate::scope::snapshot_tree;
@@ -312,14 +312,22 @@ pub fn run_caged_agent(
         }
 
         // Fail closed: ANY Fault or Error rejects. In strict mode, Unsupported also rejects.
-        let probe_ok = if !enable_probe {
-            true
-        } else {
-            !probe_entries.iter().any(|e| {
-                matches!(e.status, ProbeStatus::Fault | ProbeStatus::Error)
+        let mut probe_reject_reasons: Vec<String> = Vec::new();
+        if enable_probe {
+            for e in &probe_entries {
+                if matches!(e.status, ProbeStatus::Fault | ProbeStatus::Error)
                     || (probe_strict && e.status == ProbeStatus::Unsupported)
-            })
-        };
+                {
+                    probe_reject_reasons.push(format!(
+                        "PROBE_{}:{}:{}",
+                        e.status.as_str(),
+                        e.language,
+                        e.detail
+                    ));
+                }
+            }
+        }
+        let probe_ok = probe_reject_reasons.is_empty();
 
         // Pick primary probe report for SARIF/HTML export (preferring failing report first)
         let primary_probe = probe_entries
@@ -330,13 +338,14 @@ pub fn run_caged_agent(
 
         let allow_apply_now = apply && probe_ok;
 
-        let check = run_check_with_key(
+        let check = run_check_with_options(
             &real_repo,
             manifest_path,
             &CandidateSource::CandidateDir(cage_ws.clone()),
             allow_apply_now,
             shared_target_dir,
             sign_key,
+            &probe_reject_reasons,
         )?;
 
         let accepted = check.accepted && probe_ok;

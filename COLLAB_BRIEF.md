@@ -45,7 +45,7 @@ Across 25 controlled studies on C11 and Rust coding-agent workflows (`Qwen2.5-Co
 | Broken `BW.30` patches passing `smoke_gate` (all 3 models) | `16` | **11 / 16 (68.8%) caught** with zero tests (`1.56s` median C) |
 | Broken `BW.30` patches passing `smoke_gate` (`Qwen2.5-Coder 14B`) | `5` | **4 / 5 (80.0%) caught** with zero tests |
 | Untouched upstream `DaveGamble/cJSON`, `lz4/lz4`, `cesanta/mjson`, `tidwall/match.c` | `14 fns` | **CLEAN (0 false positives)** across **255,615 mutations** inside Seatbelt (`cJSON` 135k muts in `2.15 s`) |
-| Upstream open-source C catches (zero tests written) | `14 fns` | **Net-new upstream PR filed** ([cesanta/frozen#90](https://github.com/cesanta/frozen/pull/90), verified `CLEAN` across 20k dual-compiler muts & 282 ASan+UBSan tests), plus 3 independently rediscovered open issues (`parson#238`, `tiny-regex-c#101` shrunk 370 → 2 calls via `ddmin`, `munit#30`) |
+| Upstream open-source C catches (zero tests written) | `15 fns` | **2 net-new upstream PRs filed** ([cesanta/frozen#90](https://github.com/cesanta/frozen/pull/90) UB in `hexdec`/`json_unescape`, [clibs/wildcardcmp#3](https://github.com/clibs/wildcardcmp/pull/3) `SIGSEGV` NULL deref on `("a", "")`, both fixes verified `CLEAN` across 20k dual-compiler muts), plus 3 independently rediscovered open issues (`parson#238`, `tiny-regex-c#101` shrunk 370 → 2 calls via `ddmin`, `munit#30`) |
 
 **Honest scope boundary:** Zero-test probes catch UB, sanitizer faults, panics, crashes, and `-O0`/`-O2`/`-O3` splits without tests, and `bdiff` surfaces semantic output changes for review; purely legal logic errors (e.g., unsigned wraparound or wrong business math) still require host-owned tests (`verso check`).
 

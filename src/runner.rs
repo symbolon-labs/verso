@@ -432,6 +432,26 @@ pub fn run_check_with_key(
     shared_target_dir: Option<&Path>,
     sign_key: Option<&[u8]>,
 ) -> Result<CheckOutcome, String> {
+    run_check_with_options(
+        repo_root,
+        manifest_path,
+        source,
+        apply,
+        shared_target_dir,
+        sign_key,
+        &[],
+    )
+}
+
+pub(crate) fn run_check_with_options(
+    repo_root: &Path,
+    manifest_path: &Path,
+    source: &CandidateSource,
+    apply: bool,
+    shared_target_dir: Option<&Path>,
+    sign_key: Option<&[u8]>,
+    extra_reject_reasons: &[String],
+) -> Result<CheckOutcome, String> {
     let real_repo = fs::canonicalize(repo_root)
         .map_err(|e| format!("invalid repo path {}: {e}", repo_root.display()))?;
     let (manifest, manifest_raw) = VersoManifest::load(manifest_path)?;
@@ -681,6 +701,7 @@ pub fn run_check_with_key(
             }
         }
 
+        reasons.extend(extra_reject_reasons.iter().cloned());
         let accepted = reasons.is_empty();
         let mut applied = false;
 

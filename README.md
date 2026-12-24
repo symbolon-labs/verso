@@ -33,7 +33,8 @@ Pointed `verso probe --files <file.c> --repro repro.c --sarif out.sarif` directl
 | `lz4/lz4` (`lib/lz4.c`) | 13.0k | 4 | 80,000 muts | **CLEAN (0 false positives)** | 6.81 s |
 | `cesanta/mjson` | 474 | 1 | 23 / 1,036 edges · 20,000 muts | **CLEAN (0 false positives)** | 1.57 s |
 | `tidwall/match.c` | 26 | 1 | 19 / 32 edges · 20,000 muts | **CLEAN (0 false positives)** | 0.84 s |
-| **`cesanta/frozen`** | 774 | 1 (`json_unescape`) | Evolved `\u00\x0a\x0d...` via 20k ring fuzzer | **Net-new upstream UB bug found & PR filed:** [cesanta/frozen#90](https://github.com/cesanta/frozen/pull/90) (missing hex validation + signed negative left-shift UB in `hexdec` + `NULL` ptr arithmetic; verified `CLEAN` across 20,000 dual-compiler muts & 282 ASan+UBSan unit tests) | 2.09 s |
+| **`cesanta/frozen`** | 774 | 1 (`json_unescape`) | Evolved `\u00\x0a\x0d...` via 20k ring fuzzer | **Net-new upstream UB bug found & PR filed:** [cesanta/frozen#90](https://github.com/cesanta/frozen/pull/90) (missing hex validation + signed negative left-shift UB in `hexdec` + `NULL` ptr arithmetic; fix verified `CLEAN` across 20k dual-compiler muts & 282 ASan+UBSan unit tests) | 2.09 s |
+| **`clibs/wildcardcmp`** | 21 | 1 (`wildcardcmp`) | Synthesized `("a", "")` in 1.45 s | **Net-new upstream `SIGSEGV` found & PR filed:** [clibs/wildcardcmp#3](https://github.com/clibs/wildcardcmp/pull/3) (unguarded NULL pointer dereference at `wildcardcmp.c:18` + trailing-wildcard false match; fix verified `CLEAN` across 20k dual-compiler muts & ASan+UBSan) | 1.45 s |
 | `kgabis/parson` | 6.7k | 10 | 157 / 1,844 edges · 12,000 muts | **Independently rediscovered open bug** (`parson#238`, unguarded `NULL` SEGV in `json_parse_string_with_comments`, verified 1-call `repro.c`) | 4.46 s |
 | `kokke/tiny-regex-c` | 1.4k | 1 (`re_match`) | Coverage-evolved stateful trap | **Independently rediscovered open bug** (`tiny-regex-c#101`, ASan `global-buffer-overflow` in `matchcharclass`, auto-shrunk via `ddmin` **370 → 2 calls** into compiling `repro.c`) | 8.65 s |
 | `nemequ/munit` | 751 | 2 | Boundary grid (`0, 0`) | **Independently rediscovered open bug** (`munit#30`, divide-by-zero in `munit_rand_state_at_most`) | 2.26 s |
@@ -46,9 +47,13 @@ Pointed `verso probe --files <file.c> --repro repro.c --sarif out.sarif` directl
 ## Quick Start
 
 ```sh
+# 1-command SHA-256-verified install (macOS arm64, Linux x86_64/aarch64 static musl)
+curl -fsSL https://symbolonlabs.com/verso/install.sh | sh
+
+# Or build from source (zero external Rust dependencies)
 cargo build --release
-./target/release/verso selftest
-./target/release/verso demo
+verso selftest
+verso demo
 
 # C / C++17 coverage-guided probe (auto, clang, zig cc, or dual compiler diff) + ddmin repro + SARIF/HTML
 verso probe --cc dual --files src/parser.c -I src --repro repro.c --sarif out.sarif --html report.html

@@ -8,11 +8,12 @@
 //!   - eliminated faults (`FIXED_FAULT`: bugs present in base and fixed in candidate),
 //!   - persisting faults.
 
+use crate::cage::{find_c_units_for_headers, is_c_header_rel, is_c_source_rel};
 use crate::git::{extract_head_tree, extract_staged_tree};
 use crate::json::Json;
 use crate::probe::{
-    parse_c_functions, run_c_probe_with_backend, run_rust_probe, CcBackend, ProbeFinding,
-    ProbeReport,
+    parse_c_functions, parse_rust_functions, parse_rust_impls, run_c_probe_with_backend,
+    run_rust_probe_filtered, CcBackend, ProbeFinding, ProbeReport,
 };
 use crate::probe_py::run_python_probe;
 use crate::probe_zig::{parse_zig_functions, run_zig_probe};
@@ -84,23 +85,60 @@ fn fault_key(f: &ProbeFinding) -> String {
     format!("{}:{}", f.function, f.kind)
 }
 
-fn compare_probe_reports(base: &ProbeReport, cand: &ProbeReport) -> BDiffReport {
+fn parse_py_top_level_defs(src: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in src.lines() {
+        if let Some(rest) = line.strip_prefix("def ") {
+            if let Some(open) = rest.find('(') {
+                let name = rest[..open].trim();
+                if !name.is_empty()
+                    && !name.starts_with('_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    out.insert(name.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn compare_probe_reports(base: &ProbeReport, cand: &ProbeReport) -> BDiffReport {
     let base_map = primary_results(base);
     let cand_map = primary_results(cand);
+
+    // Index deterministic candidate outputs by canonical input string so function reordering,
+    // added/removed helper functions, or shifted mined-literal tables never misalign base vs cand!
+    let mut cand_by_inp: BTreeMap<&str, &str> = BTreeMap::new();
+    for (&cid, (inp, cv)) in cand_map {
+        if (cid % 10000) >= 5000 {
+            continue;
+        }
+        cand_by_inp.entry(inp.as_str()).or_insert(cv.as_str());
+    }
 
     let mut common_inputs = 0usize;
     let mut unchanged_count = 0usize;
     let mut changed_count = 0usize;
     let mut changes = Vec::new();
+    let mut seen_inputs: BTreeSet<&str> = BTreeSet::new();
 
     for (&cid, (inp, bv)) in base_map {
-        // Align 1-to-1 on deterministic call_ids (< 5000 offset per fn); evolved paths still checked for faults.
+        // Align on deterministic inputs (< 5000 offset per fn); evolved paths still checked for faults.
         if (cid % 10000) >= 5000 {
             continue;
         }
-        if let Some((_, cv)) = cand_map.get(&cid) {
+        if !seen_inputs.insert(inp.as_str()) {
+            continue;
+        }
+        let matched_cv = cand_map
+            .get(&cid)
+            .and_then(|(cinp, cv)| if cinp == inp { Some(cv.as_str()) } else { None })
+            .or_else(|| cand_by_inp.get(inp.as_str()).copied());
+
+        if let Some(cv) = matched_cv {
             common_inputs += 1;
-            if bv == cv {
+            if bv.as_str() == cv {
                 unchanged_count += 1;
             } else {
                 changed_count += 1;
@@ -109,7 +147,7 @@ fn compare_probe_reports(base: &ProbeReport, cand: &ProbeReport) -> BDiffReport 
                     function: fname,
                     input: inp.clone(),
                     base_output: bv.clone(),
-                    candidate_output: cv.clone(),
+                    candidate_output: cv.to_string(),
                 });
             }
         }
@@ -266,9 +304,17 @@ pub fn run_bdiff_zig_files(old_file: &Path, new_file: &Path) -> Result<BDiffRepo
 
 /// Compare two Python source files (old vs new) semantically inside the OS sandbox.
 pub fn run_bdiff_py_files(old_file: &Path, new_file: &Path) -> Result<BDiffReport, String> {
+    let old_src = fs::read_to_string(old_file)
+        .map_err(|e| format!("failed to read {}: {e}", old_file.display()))?;
+    let new_src = fs::read_to_string(new_file)
+        .map_err(|e| format!("failed to read {}: {e}", new_file.display()))?;
+    let old_fns = parse_py_top_level_defs(&old_src);
+    let new_fns = parse_py_top_level_defs(&new_src);
+    let common: BTreeSet<String> = old_fns.intersection(&new_fns).cloned().collect();
+    let filter = if common.is_empty() { None } else { Some(&common) };
     let (base_res, cand_res) = std::thread::scope(|s| {
-        let h_base = s.spawn(|| run_python_probe(&[old_file.to_path_buf()], None));
-        let h_cand = s.spawn(|| run_python_probe(&[new_file.to_path_buf()], None));
+        let h_base = s.spawn(|| run_python_probe(&[old_file.to_path_buf()], filter));
+        let h_cand = s.spawn(|| run_python_probe(&[new_file.to_path_buf()], filter));
         (
             h_base
                 .join()
@@ -336,6 +382,8 @@ pub fn run_bdiff_repo(
         let cand_snap = snapshot_tree(&stage_cand, &ignore_vec)?;
 
         let mut changed_c: Vec<String> = Vec::new();
+        let mut changed_c_set: BTreeSet<String> = BTreeSet::new();
+        let mut changed_headers: Vec<String> = Vec::new();
         let mut changed_rs: Vec<String> = Vec::new();
         let mut changed_py: Vec<String> = Vec::new();
         let mut changed_zig: Vec<String> = Vec::new();
@@ -351,14 +399,25 @@ pub fn run_bdiff_repo(
             if rel.starts_with("tests/") || rel.contains("/tests/") {
                 continue;
             }
-            if rel.ends_with(".c") || rel.ends_with(".cpp") || rel.ends_with(".cc") {
-                changed_c.push(rel.clone());
+            if is_c_source_rel(rel) {
+                if changed_c_set.insert(rel.clone()) {
+                    changed_c.push(rel.clone());
+                }
+            } else if is_c_header_rel(rel) {
+                changed_headers.push(rel.clone());
             } else if rel.ends_with(".rs") {
                 changed_rs.push(rel.clone());
             } else if rel.ends_with(".py") {
                 changed_py.push(rel.clone());
             } else if rel.ends_with(".zig") {
                 changed_zig.push(rel.clone());
+            }
+        }
+        if !changed_headers.is_empty() {
+            for unit in find_c_units_for_headers(&stage_cand, &cand_snap, &changed_headers) {
+                if base_snap.contains_key(&unit) && changed_c_set.insert(unit.clone()) {
+                    changed_c.push(unit);
+                }
             }
         }
 
@@ -436,17 +495,70 @@ pub fn run_bdiff_repo(
 
         if !changed_rs.is_empty() && base_root.join("Cargo.toml").is_file() {
             let rs_paths: Vec<PathBuf> = changed_rs.iter().map(PathBuf::from).collect();
-            let base_rep = run_rust_probe(&base_root, &rs_paths, shared_target_dir)?;
-            let cand_rep = run_rust_probe(&stage_cand, &rs_paths, shared_target_dir)?;
+            let collect_rs_names = |root_p: &Path| -> BTreeSet<String> {
+                let mut set = BTreeSet::new();
+                for r in &changed_rs {
+                    if let Ok(src) = fs::read_to_string(root_p.join(r)) {
+                        for s in parse_rust_functions("", &src) {
+                            set.insert(s.name);
+                        }
+                        for imp in parse_rust_impls("", &src) {
+                            for m in imp.methods {
+                                set.insert(format!("{}::{}", imp.type_name, m.name));
+                            }
+                        }
+                    }
+                }
+                set
+            };
+            let common_rs: BTreeSet<String> = collect_rs_names(&base_root)
+                .intersection(&collect_rs_names(&stage_cand))
+                .cloned()
+                .collect();
+            let filter = if common_rs.is_empty() {
+                None
+            } else {
+                Some(&common_rs)
+            };
+            let (base_rep, cand_rep) = if shared_target_dir.is_none() {
+                let (br, cr) = std::thread::scope(|s| {
+                    let hb = s.spawn(|| run_rust_probe_filtered(&base_root, &rs_paths, None, filter));
+                    let hc = s.spawn(|| run_rust_probe_filtered(&stage_cand, &rs_paths, None, filter));
+                    (
+                        hb.join().unwrap_or_else(|_| Err("bdiff rust base thread panicked".into())),
+                        hc.join().unwrap_or_else(|_| Err("bdiff rust cand thread panicked".into())),
+                    )
+                });
+                (br?, cr?)
+            } else {
+                (
+                    run_rust_probe_filtered(&base_root, &rs_paths, shared_target_dir, filter)?,
+                    run_rust_probe_filtered(&stage_cand, &rs_paths, shared_target_dir, filter)?,
+                )
+            };
             return Ok(compare_probe_reports(&base_rep, &cand_rep));
         }
 
         if !changed_py.is_empty() {
             let base_files: Vec<PathBuf> = changed_py.iter().map(|r| base_root.join(r)).collect();
             let cand_files: Vec<PathBuf> = changed_py.iter().map(|r| stage_cand.join(r)).collect();
+            let mut base_fns = BTreeSet::new();
+            for bf in &base_files {
+                if let Ok(src) = fs::read_to_string(bf) {
+                    base_fns.extend(parse_py_top_level_defs(&src));
+                }
+            }
+            let mut cand_fns = BTreeSet::new();
+            for cf in &cand_files {
+                if let Ok(src) = fs::read_to_string(cf) {
+                    cand_fns.extend(parse_py_top_level_defs(&src));
+                }
+            }
+            let common: BTreeSet<String> = base_fns.intersection(&cand_fns).cloned().collect();
+            let filter = if common.is_empty() { None } else { Some(&common) };
             let (base_res, cand_res) = std::thread::scope(|s| {
-                let h_base = s.spawn(|| run_python_probe(&base_files, None));
-                let h_cand = s.spawn(|| run_python_probe(&cand_files, None));
+                let h_base = s.spawn(|| run_python_probe(&base_files, filter));
+                let h_cand = s.spawn(|| run_python_probe(&cand_files, filter));
                 (
                     h_base
                         .join()
@@ -464,9 +576,27 @@ pub fn run_bdiff_repo(
         if !changed_zig.is_empty() {
             let base_files: Vec<PathBuf> = changed_zig.iter().map(|r| base_root.join(r)).collect();
             let cand_files: Vec<PathBuf> = changed_zig.iter().map(|r| stage_cand.join(r)).collect();
+            let mut base_fns = BTreeSet::new();
+            for bf in &base_files {
+                if let Ok(src) = fs::read_to_string(bf) {
+                    for sig in parse_zig_functions(&src, 0) {
+                        base_fns.insert(sig.name);
+                    }
+                }
+            }
+            let mut cand_fns = BTreeSet::new();
+            for cf in &cand_files {
+                if let Ok(src) = fs::read_to_string(cf) {
+                    for sig in parse_zig_functions(&src, 0) {
+                        cand_fns.insert(sig.name);
+                    }
+                }
+            }
+            let common: BTreeSet<String> = base_fns.intersection(&cand_fns).cloned().collect();
+            let filter = if common.is_empty() { None } else { Some(&common) };
             let (base_res, cand_res) = std::thread::scope(|s| {
-                let h_base = s.spawn(|| run_zig_probe(&base_files, None));
-                let h_cand = s.spawn(|| run_zig_probe(&cand_files, None));
+                let h_base = s.spawn(|| run_zig_probe(&base_files, filter));
+                let h_cand = s.spawn(|| run_zig_probe(&cand_files, filter));
                 (
                     h_base
                         .join()
@@ -612,4 +742,58 @@ pub fn bdiff_to_json(r: &BDiffReport) -> Json {
         ),
     );
     Json::Obj(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::ProbeProfileRun;
+
+    #[test]
+    fn bdiff_aligns_by_input_even_when_function_order_and_call_ids_shift() {
+        let mut base_res = BTreeMap::new();
+        base_res.insert(0, ("foo(1)".into(), "10".into()));
+        base_res.insert(1, ("foo(2)".into(), "20".into()));
+        base_res.insert(10000, ("bar(5)".into(), "50".into()));
+
+        // Candidate swapped function order AND inserted a new helper at id 0..10000
+        let mut cand_res = BTreeMap::new();
+        cand_res.insert(0, ("helper(0)".into(), "0".into()));
+        cand_res.insert(10000, ("bar(5)".into(), "50".into()));
+        cand_res.insert(20000, ("foo(1)".into(), "10".into()));
+        cand_res.insert(20001, ("foo(2)".into(), "99".into()));
+
+        let mk = |res: BTreeMap<usize, (String, String)>| ProbeReport {
+            kind: "c".into(),
+            functions: vec!["foo".into(), "bar".into()],
+            total_inputs: res.len(),
+            coverage: None,
+            profiles: vec![ProbeProfileRun {
+                name: "clang_O0".into(),
+                build_exit: 0,
+                run_exit: 0,
+                timed_out: false,
+                duration_ms: 1,
+                calls_completed: res.len(),
+                stderr_tail: String::new(),
+                results: res,
+            }],
+            findings: vec![],
+            repro_c: None,
+            repro_verified: false,
+            repro_calls: 0,
+            repro_orig_trace: 0,
+            passed: true,
+            canary_ok: true,
+            report_sha256: "0".repeat(64),
+        };
+
+        let bd = compare_probe_reports(&mk(base_res), &mk(cand_res));
+        assert_eq!(bd.common_inputs, 3);
+        assert_eq!(bd.unchanged_count, 2);
+        assert_eq!(bd.changed_count, 1);
+        assert_eq!(bd.changes[0].input, "foo(2)");
+        assert_eq!(bd.changes[0].base_output, "20");
+        assert_eq!(bd.changes[0].candidate_output, "99");
+    }
 }

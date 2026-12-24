@@ -8,9 +8,34 @@ use crate::bdiff::BDiffReport;
 use crate::json::Json;
 use crate::probe::{ProbeFinding, ProbeReport};
 use crate::runner::CheckOutcome;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Parse optional `file:line:col` location prefix from UBSan/ASan/Python diagnostics.
+fn normalize_sarif_uri(raw: &str) -> String {
+    let norm = raw.replace('\\', "/");
+    let clean = norm.trim_start_matches("./");
+    // Strip temp staging prefixes while preserving repo-relative directory structure
+    for marker in ["/workspace/", "/repo/", "/src/", "/include/", "/lib/", "/tests/"] {
+        if let Some(idx) = clean.rfind(marker) {
+            let tail = match marker {
+                "/workspace/" | "/repo/" => &clean[idx + marker.len()..],
+                _ => &clean[idx + 1..],
+            };
+            if !tail.is_empty() {
+                return tail.to_string();
+            }
+        }
+    }
+    if clean.starts_with('/') {
+        std::path::Path::new(clean)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| clean.to_string())
+    } else {
+        clean.to_string()
+    }
+}
+
+/// Parse optional `file:line:col` location prefix from UBSan/ASan/Python/Zig diagnostics.
 fn parse_location_from_detail(detail: &str) -> Option<(String, i64, Option<i64>)> {
     for tok in detail.split_whitespace() {
         let clean = tok.trim_end_matches(':');
@@ -20,17 +45,19 @@ fn parse_location_from_detail(detail: &str) -> Option<(String, i64, Option<i64>)
             if file.ends_with(".c")
                 || file.ends_with(".cpp")
                 || file.ends_with(".cc")
+                || file.ends_with(".cxx")
                 || file.ends_with(".h")
+                || file.ends_with(".hpp")
+                || file.ends_with(".hh")
+                || file.ends_with(".hxx")
                 || file.ends_with(".rs")
                 || file.ends_with(".py")
+                || file.ends_with(".zig")
             {
                 if let Ok(line) = parts[1].parse::<i64>() {
                     let col = parts.get(2).and_then(|c| c.parse::<i64>().ok());
-                    let short = std::path::Path::new(file)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| file.to_string());
-                    return Some((short, line.max(1), col.map(|c| c.max(1))));
+                    let uri = normalize_sarif_uri(file);
+                    return Some((uri, line.max(1), col.map(|c| c.max(1))));
                 }
             }
         }
@@ -38,12 +65,37 @@ fn parse_location_from_detail(detail: &str) -> Option<(String, i64, Option<i64>)
     None
 }
 
+fn rule_short_desc(rule_id: &str) -> &'static str {
+    match rule_id {
+        "VERSO/SANITIZER_TRAP" => "Sanitizer or runtime safety check trap (UBSan/ASan/ReleaseSafe)",
+        "VERSO/RUNTIME_CRASH" => "Unhandled native runtime crash or signal",
+        "VERSO/COMPILER_DIVERGENCE" => "Differential divergence across optimization levels or compilers",
+        "VERSO/RUST_RELEASE_DIVERGENCE" => "Rust debug vs release optimization or overflow divergence",
+        "VERSO/RUST_PANIC" => "Unhandled Rust panic on synthesized input",
+        "VERSO/PYTHON_CRASH" => "Unhandled Python runtime exception on synthesized input",
+        "VERSO/NON_FINITE_OUTPUT" | "VERSO/NON_FINITE_FLOAT" => "Finite input produced NaN or Inf output",
+        "VERSO/BUILD_FAILED" => "Build failed during verification",
+        "VERSO/TIMEOUT" => "Execution exceeded configured timeout",
+        "VERSO/SCOPE_READ_ONLY" => "Patch modified a host-locked read-only path",
+        "VERSO/SCOPE_OUT_OF_BOUNDS" => "Patch modified a path outside manifest writable_paths",
+        "VERSO/FORBIDDEN_PATTERN" => "Patch introduced a forbidden code pattern",
+        "VERSO/ATOMIC_PAIR_INCOMPLETE" => "Patch modified only one file of an atomic pair",
+        _ => "Verso verification gate or zero-test probe finding",
+    }
+}
+
 fn sarif_result_from_finding(f: &ProbeFinding, fallback_uri: &str) -> Json {
     let mut r = BTreeMap::new();
     r.insert("ruleId".into(), Json::Str(format!("VERSO/{}", f.kind)));
     let level = match f.kind.as_str() {
-        "SANITIZER_TRAP" | "RUNTIME_CRASH" | "COMPILER_DIVERGENCE" | "RUST_RELEASE_DIVERGENCE"
-        | "RUST_PANIC" | "PYTHON_CRASH" | "NON_FINITE_OUTPUT" => "error",
+        "SANITIZER_TRAP"
+        | "RUNTIME_CRASH"
+        | "COMPILER_DIVERGENCE"
+        | "RUST_RELEASE_DIVERGENCE"
+        | "RUST_PANIC"
+        | "PYTHON_CRASH"
+        | "NON_FINITE_OUTPUT"
+        | "NON_FINITE_FLOAT" => "error",
         _ => "warning",
     };
     r.insert("level".into(), Json::Str(level.into()));
@@ -56,7 +108,7 @@ fn sarif_result_from_finding(f: &ProbeFinding, fallback_uri: &str) -> Json {
     r.insert("message".into(), Json::Obj(msg));
 
     let (uri, line, col) = parse_location_from_detail(&f.detail)
-        .unwrap_or_else(|| (fallback_uri.to_string(), 1, None));
+        .unwrap_or_else(|| (normalize_sarif_uri(fallback_uri), 1, None));
     let mut art = BTreeMap::new();
     art.insert("uri".into(), Json::Str(uri));
     let mut region = BTreeMap::new();
@@ -75,13 +127,29 @@ fn sarif_result_from_finding(f: &ProbeFinding, fallback_uri: &str) -> Json {
 }
 
 fn wrap_sarif_runs(results: Vec<Json>) -> Json {
+    let mut seen_rules = BTreeSet::new();
+    let mut rules = Vec::new();
+    for res in &results {
+        if let Some(rid) = res.get("ruleId").and_then(|v| v.as_str()) {
+            if seen_rules.insert(rid.to_string()) {
+                let mut desc = BTreeMap::new();
+                desc.insert("text".into(), Json::Str(rule_short_desc(rid).into()));
+                let mut rule = BTreeMap::new();
+                rule.insert("id".into(), Json::Str(rid.to_string()));
+                rule.insert("shortDescription".into(), Json::Obj(desc));
+                rules.push(Json::Obj(rule));
+            }
+        }
+    }
+
     let mut driver = BTreeMap::new();
     driver.insert("name".into(), Json::Str("verso".into()));
-    driver.insert("version".into(), Json::Str("0.8.2".into()));
+    driver.insert("version".into(), Json::Str(env!("CARGO_PKG_VERSION").into()));
     driver.insert(
         "informationUri".into(),
         Json::Str("https://symbolonlabs.com/verso".into()),
     );
+    driver.insert("rules".into(), Json::Arr(rules));
     let mut tool = BTreeMap::new();
     tool.insert("driver".into(), Json::Obj(driver));
 
@@ -108,7 +176,7 @@ pub fn probe_to_sarif(r: &ProbeReport, fallback_uri: &str) -> Json {
     wrap_sarif_runs(results)
 }
 
-pub fn check_to_sarif(out: &CheckOutcome, probe: Option<&ProbeReport>) -> Json {
+pub fn check_to_sarif(out: &CheckOutcome, probes: &[&ProbeReport]) -> Json {
     let mut results = Vec::new();
     for reason in &out.reasons {
         let mut r = BTreeMap::new();
@@ -118,9 +186,14 @@ pub fn check_to_sarif(out: &CheckOutcome, probe: Option<&ProbeReport>) -> Json {
         let mut msg = BTreeMap::new();
         msg.insert("text".into(), Json::Str(reason.clone()));
         r.insert("message".into(), Json::Obj(msg));
-        let uri = reason.split(':').nth(1).unwrap_or("verso.json");
+        let uri = match rule {
+            "SCOPE_READ_ONLY" | "SCOPE_OUT_OF_BOUNDS" | "FORBIDDEN_PATTERN" => {
+                reason.split(':').nth(1).unwrap_or("verso.json")
+            }
+            _ => "verso.json",
+        };
         let mut art = BTreeMap::new();
-        art.insert("uri".into(), Json::Str(uri.into()));
+        art.insert("uri".into(), Json::Str(normalize_sarif_uri(uri)));
         let mut phys = BTreeMap::new();
         phys.insert("artifactLocation".into(), Json::Obj(art));
         let mut loc = BTreeMap::new();
@@ -128,7 +201,7 @@ pub fn check_to_sarif(out: &CheckOutcome, probe: Option<&ProbeReport>) -> Json {
         r.insert("locations".into(), Json::Arr(vec![Json::Obj(loc)]));
         results.push(Json::Obj(r));
     }
-    if let Some(pr) = probe {
+    for pr in probes {
         for f in &pr.findings {
             results.push(sarif_result_from_finding(f, "target"));
         }
@@ -141,6 +214,7 @@ fn html_esc(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn html_shell(title: &str, badge_ok: bool, badge_text: &str, body_html: &str) -> String {
@@ -182,7 +256,7 @@ pre {{ margin:0; padding:14px; background:var(--bg); border:1px solid var(--line
 <header>
   <div>
     <h1>{title}</h1>
-    <div class="meta">VERSO v0.8.2 · Symbolon Labs · Offline Verification Audit Report</div>
+    <div class="meta">VERSO v{version} · Symbolon Labs · Offline Verification Audit Report</div>
   </div>
   <div class="badge {badge_cls}">{badge_text}</div>
 </header>
@@ -192,6 +266,7 @@ pre {{ margin:0; padding:14px; background:var(--bg); border:1px solid var(--line
 </html>
 "#,
         title = html_esc(title),
+        version = env!("CARGO_PKG_VERSION"),
         badge_cls = badge_cls,
         badge_text = html_esc(badge_text),
         body_html = body_html
@@ -343,7 +418,7 @@ pub fn bdiff_to_html(r: &BDiffReport) -> String {
     )
 }
 
-pub fn check_to_html(out: &CheckOutcome, probe: Option<&ProbeReport>) -> String {
+pub fn check_to_html(out: &CheckOutcome, probes: &[&ProbeReport]) -> String {
     let mut b = String::new();
     let canary_str = out
         .canary
@@ -384,20 +459,78 @@ pub fn check_to_html(out: &CheckOutcome, probe: Option<&ProbeReport>) -> String 
         b.push_str("</pre></section>");
     }
 
-    if let Some(pr) = probe {
+    for pr in probes {
         b.push_str(&format!(
-            "<section><h2>Zero-Test Probe ({})</h2><p class=\"mono\">Verdict: {} | Findings: {}</p></section>",
+            "<section><h2>Zero-Test Probe ({})</h2><p class=\"mono\">Verdict: {} | Findings: {}</p>",
             html_esc(&pr.kind),
             if pr.passed { "CLEAN" } else { "FAULT_DETECTED" },
             pr.findings.len()
         ));
+        if !pr.findings.is_empty() {
+            b.push_str("<table><thead><tr><th>Kind</th><th>Function</th><th>Input</th><th>Diagnostic</th></tr></thead><tbody>");
+            for f in &pr.findings {
+                b.push_str(&format!(
+                    "<tr><td class=\"mono fail\">{}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td></tr>",
+                    html_esc(&f.kind),
+                    html_esc(&f.function),
+                    html_esc(&f.input),
+                    html_esc(&f.detail)
+                ));
+            }
+            b.push_str("</tbody></table>");
+        }
+        b.push_str("</section>");
     }
 
-    let ok = out.accepted && probe.map(|p| p.passed).unwrap_or(true);
+    let ok = out.accepted && probes.iter().all(|p| p.passed);
     html_shell(
         &format!("VERSO Gate · {}", out.project),
         ok,
         if ok { "ACCEPT" } else { "REJECT" },
         &b,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sarif_preserves_repo_relative_paths_zig_ext_and_populates_rules() {
+        let rep = ProbeReport {
+            kind: "zig".into(),
+            functions: vec!["calc".into()],
+            total_inputs: 10,
+            coverage: None,
+            profiles: vec![],
+            findings: vec![
+                ProbeFinding {
+                    function: "calc".into(),
+                    kind: "SANITIZER_TRAP".into(),
+                    input: "calc(1)".into(),
+                    detail: "/tmp/verso-cage-123/workspace/src/math/calc.zig:42:9: runtime error: overflow".into(),
+                },
+                ProbeFinding {
+                    function: "calc".into(),
+                    kind: "NON_FINITE_FLOAT".into(),
+                    input: "calc(0)".into(),
+                    detail: "produced NAN".into(),
+                },
+            ],
+            repro_c: None,
+            repro_verified: false,
+            repro_calls: 0,
+            repro_orig_trace: 0,
+            passed: false,
+            canary_ok: true,
+            report_sha256: "a".repeat(64),
+        };
+        let sarif = probe_to_sarif(&rep, "src/math/calc.zig");
+        let pretty = sarif.to_pretty();
+        assert!(pretty.contains("\"uri\": \"src/math/calc.zig\""), "{pretty}");
+        assert!(pretty.contains("\"startLine\": 42"), "{pretty}");
+        assert!(pretty.contains("\"rules\": ["), "{pretty}");
+        assert!(pretty.contains("\"id\": \"VERSO/SANITIZER_TRAP\""), "{pretty}");
+        assert!(pretty.contains("\"id\": \"VERSO/NON_FINITE_FLOAT\""), "{pretty}");
+    }
 }

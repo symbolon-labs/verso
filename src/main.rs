@@ -1,4 +1,4 @@
-//! VERSO CLI v0.8.2: allowlist OS-sandboxed agent cage & builds (read/write/net/env), fail-closed 5-language synthesis, transactional rollback apply, HMAC-SHA256 receipts, stateful ddmin, bdiff & SARIF/HTML.
+//! VERSO CLI v0.8.3: allowlist OS-sandboxed agent cage & builds (read/write/net/env), fail-closed 5-language synthesis, transactional rollback apply, HMAC-SHA256 receipts, stateful ddmin, bdiff & SARIF/HTML.
 
 mod bdiff;
 mod cage;
@@ -44,8 +44,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn usage() {
+    let ver = env!("CARGO_PKG_VERSION");
     eprintln!(
-        "verso 0.8.2 — Host-owned OS-sandboxed verification gate, fail-closed 5-language synthesis, transactional apply & HMAC receipts (Symbolon Labs)\n\
+        "verso {ver} — Host-owned OS-sandboxed verification gate, fail-closed 5-language synthesis, transactional apply & HMAC receipts (Symbolon Labs)\n\
          \n\
          USAGE:\n\
          \tverso demo\n\
@@ -64,50 +65,108 @@ fn usage() {
     );
 }
 
-fn flag_val(args: &[String], name: &str) -> Option<String> {
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == name && i + 1 < args.len() {
-            return Some(args[i + 1].clone());
-        }
-        i += 1;
-    }
-    None
+#[derive(Default)]
+struct ParsedArgs {
+    bools: std::collections::BTreeSet<String>,
+    vals: std::collections::BTreeMap<String, Vec<String>>,
+    files: Vec<PathBuf>,
+    positionals: Vec<String>,
 }
 
-fn all_flag_vals(args: &[String], name: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = 0;
+impl ParsedArgs {
+    fn has(&self, name: &str) -> bool {
+        self.bools.contains(name)
+    }
+
+    fn val(&self, name: &str) -> Option<String> {
+        self.vals.get(name).and_then(|v| v.last().cloned())
+    }
+
+    fn all_vals(&self, name: &str) -> Vec<String> {
+        self.vals.get(name).cloned().unwrap_or_default()
+    }
+}
+
+/// Fail-closed CLI flag parser supporting `--flag val`, `--flag=val`, `-I dir`, `-Idir`,
+/// and `--files f1 f2 ...`. Any unknown flag or missing value returns an explicit error
+/// so typos like `--sign_key` or `--probe-stict` can never silently downgrade security.
+fn parse_flags(
+    args: &[String],
+    bool_flags: &[&str],
+    val_flags: &[&str],
+    allow_files_list: bool,
+    max_positionals: usize,
+) -> Result<ParsedArgs, String> {
+    let mut out = ParsedArgs::default();
+    let mut i = 0usize;
     while i < args.len() {
-        if args[i] == name && i + 1 < args.len() {
-            out.push(args[i + 1].clone());
+        let a = &args[i];
+        if allow_files_list && a == "--files" {
+            i += 1;
+            let start = out.files.len();
+            while i < args.len() && !args[i].starts_with('-') {
+                out.files.push(PathBuf::from(&args[i]));
+                i += 1;
+            }
+            if out.files.len() == start {
+                return Err("flag '--files' requires at least one file path".into());
+            }
+            continue;
+        }
+        if a.starts_with("-I") && a.len() > 2 && val_flags.contains(&"-I") {
+            out.vals
+                .entry("-I".into())
+                .or_default()
+                .push(a[2..].to_string());
+            i += 1;
+            continue;
+        }
+        if let Some((flag, inline_val)) = a.split_once('=') {
+            if flag.starts_with("--") {
+                if val_flags.contains(&flag) {
+                    if inline_val.is_empty() {
+                        return Err(format!("flag '{flag}' requires a non-empty value"));
+                    }
+                    out.vals
+                        .entry(flag.to_string())
+                        .or_default()
+                        .push(inline_val.to_string());
+                    i += 1;
+                    continue;
+                }
+                if bool_flags.contains(&flag) {
+                    return Err(format!("boolean flag '{flag}' does not take a value"));
+                }
+                return Err(format!("unknown flag '{flag}'"));
+            }
+        }
+        if bool_flags.contains(&a.as_str()) {
+            out.bools.insert(a.clone());
+            i += 1;
+            continue;
+        }
+        if val_flags.contains(&a.as_str()) {
+            if i + 1 >= args.len() {
+                return Err(format!("flag '{a}' requires a value"));
+            }
+            out.vals
+                .entry(a.clone())
+                .or_default()
+                .push(args[i + 1].clone());
             i += 2;
             continue;
         }
-        i += 1;
-    }
-    out
-}
-
-fn collect_files_flag(args: &[String]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--files" {
-            i += 1;
-            while i < args.len() && !args[i].starts_with('-') {
-                out.push(PathBuf::from(&args[i]));
-                i += 1;
-            }
-        } else {
-            i += 1;
+        if a.starts_with('-') {
+            return Err(format!("unknown flag '{a}'"));
         }
+        if out.positionals.len() < max_positionals {
+            out.positionals.push(a.clone());
+            i += 1;
+            continue;
+        }
+        return Err(format!("unexpected positional argument '{a}'"));
     }
-    out
-}
-
-fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
+    Ok(out)
 }
 
 fn write_artifact_file(path: &str, content: &str) -> Result<(), String> {
@@ -119,19 +178,27 @@ fn write_artifact_file(path: &str, content: &str) -> Result<(), String> {
     fs::write(path, content).map_err(|e| format!("failed to write {path}: {e}"))
 }
 
-fn parse_candidate_source(sub: &[String]) -> Result<CandidateSource, String> {
-    if has_flag(sub, "--git") {
-        Ok(CandidateSource::GitWorktree)
-    } else if has_flag(sub, "--staged") {
-        Ok(CandidateSource::GitStaged)
-    } else if let Some(p) = flag_val(sub, "--overlay") {
-        Ok(CandidateSource::Overlay(PathBuf::from(p)))
-    } else if let Some(p) = flag_val(sub, "--patch") {
-        Ok(CandidateSource::UnifiedDiff(PathBuf::from(p)))
-    } else if let Some(p) = flag_val(sub, "--candidate") {
-        Ok(CandidateSource::CandidateDir(PathBuf::from(p)))
-    } else {
-        Err("specify one of --git, --staged, --overlay, --patch, or --candidate".into())
+fn parse_candidate_source(p: &ParsedArgs) -> Result<CandidateSource, String> {
+    let mut sources: Vec<CandidateSource> = Vec::new();
+    if p.has("--git") {
+        sources.push(CandidateSource::GitWorktree);
+    }
+    if p.has("--staged") {
+        sources.push(CandidateSource::GitStaged);
+    }
+    if let Some(v) = p.val("--overlay") {
+        sources.push(CandidateSource::Overlay(PathBuf::from(v)));
+    }
+    if let Some(v) = p.val("--patch") {
+        sources.push(CandidateSource::UnifiedDiff(PathBuf::from(v)));
+    }
+    if let Some(v) = p.val("--candidate") {
+        sources.push(CandidateSource::CandidateDir(PathBuf::from(v)));
+    }
+    match sources.len() {
+        0 => Err("specify one of --git, --staged, --overlay, --patch, or --candidate".into()),
+        1 => Ok(sources.into_iter().next().unwrap()),
+        _ => Err("specify only ONE of --git, --staged, --overlay, --patch, or --candidate".into()),
     }
 }
 
@@ -151,14 +218,28 @@ fn main() -> ExitCode {
             let code = run_internal_canary(&args[2], &args[3], port);
             ExitCode::from(code as u8)
         }
-        "demo" => match run_demo() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("demo failed: {e}");
-                ExitCode::from(1)
+        "-V" | "--version" | "version" => {
+            println!("verso {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        "demo" => {
+            if args.len() > 2 {
+                eprintln!("error: verso demo takes no arguments");
+                return ExitCode::from(2);
             }
-        },
+            match run_demo() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("demo failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "selftest" => {
+            if args.len() > 2 {
+                eprintln!("error: verso selftest takes no arguments");
+                return ExitCode::from(2);
+            }
             let c = verify_canary();
             println!(
                 "sandbox_canary: backend={} enforced={} read_blocked={} write_blocked={} net_blocked={} detail={}",
@@ -171,11 +252,23 @@ fn main() -> ExitCode {
             }
         }
         "init" => {
-            let sub = &args[2..];
-            let repo_arg = flag_val(sub, "--repo");
-            let kind_arg = flag_val(sub, "--kind");
-            let proj_arg = flag_val(sub, "--project");
-            let out = flag_val(sub, "--out").unwrap_or_else(|| {
+            let parsed = match parse_flags(
+                &args[2..],
+                &[],
+                &["--repo", "--kind", "--project", "--out"],
+                false,
+                0,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let repo_arg = parsed.val("--repo");
+            let kind_arg = parsed.val("--kind");
+            let proj_arg = parsed.val("--project");
+            let out = parsed.val("--out").unwrap_or_else(|| {
                 if let Some(ref r) = repo_arg {
                     Path::new(r).join("verso.json").to_string_lossy().into_owned()
                 } else {
@@ -211,12 +304,32 @@ fn main() -> ExitCode {
             }
         }
         "probe" => {
-            let sub = &args[2..];
-            let json_mode = has_flag(sub, "--json");
-            let rust_mode = has_flag(sub, "--rust");
-            let py_mode = has_flag(sub, "--python");
-            let zig_mode = has_flag(sub, "--zig");
-            let cc_backend = match flag_val(sub, "--cc") {
+            let parsed = match parse_flags(
+                &args[2..],
+                &["--json", "--rust", "--python", "--zig"],
+                &[
+                    "--cc",
+                    "--repo",
+                    "--repro",
+                    "--sarif",
+                    "--html",
+                    "--target-dir",
+                    "-I",
+                ],
+                true,
+                0,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let json_mode = parsed.has("--json");
+            let rust_mode = parsed.has("--rust");
+            let py_mode = parsed.has("--python");
+            let zig_mode = parsed.has("--zig");
+            let cc_backend = match parsed.val("--cc") {
                 Some(ref raw) => match CcBackend::parse(raw) {
                     Ok(b) => b,
                     Err(e) => {
@@ -226,16 +339,17 @@ fn main() -> ExitCode {
                 },
                 None => CcBackend::Auto,
             };
-            let repo_arg = flag_val(sub, "--repo");
-            let repro_out = flag_val(sub, "--repro");
-            let sarif_out = flag_val(sub, "--sarif");
-            let html_out = flag_val(sub, "--html");
-            let target_dir = flag_val(sub, "--target-dir").map(PathBuf::from);
-            let files = collect_files_flag(sub);
-            let mut incs: Vec<PathBuf> = all_flag_vals(sub, "-I")
+            let repo_arg = parsed.val("--repo");
+            let repro_out = parsed.val("--repro");
+            let sarif_out = parsed.val("--sarif");
+            let html_out = parsed.val("--html");
+            let target_dir = parsed.val("--target-dir").map(PathBuf::from);
+            let mut incs: Vec<PathBuf> = parsed
+                .all_vals("-I")
                 .into_iter()
                 .map(PathBuf::from)
                 .collect();
+            let files = parsed.files;
 
             let is_py = py_mode
                 || files
@@ -342,16 +456,40 @@ fn main() -> ExitCode {
             }
         }
         "bdiff" => {
-            let sub = &args[2..];
-            let json_mode = has_flag(sub, "--json");
-            let html_out = flag_val(sub, "--html");
-            let incs: Vec<PathBuf> = all_flag_vals(sub, "-I")
+            let parsed = match parse_flags(
+                &args[2..],
+                &["--json", "--git", "--staged"],
+                &[
+                    "--html",
+                    "--cc",
+                    "--old",
+                    "--new",
+                    "--repo",
+                    "--overlay",
+                    "--patch",
+                    "--candidate",
+                    "--target-dir",
+                    "-I",
+                ],
+                false,
+                0,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let json_mode = parsed.has("--json");
+            let html_out = parsed.val("--html");
+            let incs: Vec<PathBuf> = parsed
+                .all_vals("-I")
                 .into_iter()
                 .map(PathBuf::from)
                 .collect();
-            let target_dir = flag_val(sub, "--target-dir").map(PathBuf::from);
+            let target_dir = parsed.val("--target-dir").map(PathBuf::from);
 
-            let cc_backend = match flag_val(sub, "--cc") {
+            let cc_backend = match parsed.val("--cc") {
                 Some(ref raw) => match CcBackend::parse(raw) {
                     Ok(b) => b,
                     Err(e) => {
@@ -363,7 +501,7 @@ fn main() -> ExitCode {
             };
 
             let res = if let (Some(old_p), Some(new_p)) =
-                (flag_val(sub, "--old"), flag_val(sub, "--new"))
+                (parsed.val("--old"), parsed.val("--new"))
             {
                 if old_p.ends_with(".py") || new_p.ends_with(".py") {
                     run_bdiff_py_files(Path::new(&old_p), Path::new(&new_p))
@@ -372,8 +510,8 @@ fn main() -> ExitCode {
                 } else {
                     run_bdiff_c_files(Path::new(&old_p), Path::new(&new_p), &incs, cc_backend)
                 }
-            } else if let Some(repo) = flag_val(sub, "--repo") {
-                match parse_candidate_source(sub) {
+            } else if let Some(repo) = parsed.val("--repo") {
+                match parse_candidate_source(&parsed) {
                     Ok(source) => {
                         run_bdiff_repo(Path::new(&repo), &source, &incs, target_dir.as_deref())
                     }
@@ -418,18 +556,48 @@ fn main() -> ExitCode {
             };
             let opts = &sub[..sep];
             let agent_cmd = &sub[sep + 1..];
-            let Some(repo) = flag_val(opts, "--repo") else {
+            let parsed = match parse_flags(
+                opts,
+                &[
+                    "--probe",
+                    "--probe-strict",
+                    "--agent-net",
+                    "--unsandboxed-agent",
+                    "--apply",
+                    "--json",
+                ],
+                &[
+                    "--repo",
+                    "--manifest",
+                    "--agent-read",
+                    "--agent-env",
+                    "--receipt",
+                    "--sarif",
+                    "--html",
+                    "--target-dir",
+                    "--sign-key",
+                ],
+                false,
+                0,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let Some(repo) = parsed.val("--repo") else {
                 eprintln!("error: verso run requires --repo <dir>");
                 return ExitCode::from(2);
             };
-            let Some(manifest) = flag_val(opts, "--manifest") else {
+            let Some(manifest) = parsed.val("--manifest") else {
                 eprintln!("error: verso run requires --manifest <verso.json>");
                 return ExitCode::from(2);
             };
-            let enable_probe = has_flag(opts, "--probe");
-            let probe_strict = has_flag(opts, "--probe-strict");
-            let agent_net = has_flag(opts, "--agent-net");
-            let unsandboxed_agent = has_flag(opts, "--unsandboxed-agent");
+            let enable_probe = parsed.has("--probe");
+            let probe_strict = parsed.has("--probe-strict");
+            let agent_net = parsed.has("--agent-net");
+            let unsandboxed_agent = parsed.has("--unsandboxed-agent");
             if agent_net && unsandboxed_agent {
                 eprintln!("error: --agent-net and --unsandboxed-agent are mutually exclusive");
                 return ExitCode::from(2);
@@ -441,18 +609,19 @@ fn main() -> ExitCode {
             } else {
                 AgentIsolation::OsSandboxNoNet
             };
-            let agent_reads: Vec<PathBuf> = all_flag_vals(opts, "--agent-read")
+            let agent_reads: Vec<PathBuf> = parsed
+                .all_vals("--agent-read")
                 .into_iter()
                 .map(PathBuf::from)
                 .collect();
-            let agent_envs = all_flag_vals(opts, "--agent-env");
-            let apply = has_flag(opts, "--apply");
-            let json_mode = has_flag(opts, "--json");
-            let receipt_out = flag_val(opts, "--receipt");
-            let sarif_out = flag_val(opts, "--sarif");
-            let html_out = flag_val(opts, "--html");
-            let target_dir = flag_val(opts, "--target-dir").map(PathBuf::from);
-            let sign_key_path = flag_val(opts, "--sign-key").map(PathBuf::from);
+            let agent_envs = parsed.all_vals("--agent-env");
+            let apply = parsed.has("--apply");
+            let json_mode = parsed.has("--json");
+            let receipt_out = parsed.val("--receipt");
+            let sarif_out = parsed.val("--sarif");
+            let html_out = parsed.val("--html");
+            let target_dir = parsed.val("--target-dir").map(PathBuf::from);
+            let sign_key_path = parsed.val("--sign-key").map(PathBuf::from);
             let sign_key = match load_sign_key(sign_key_path.as_deref()) {
                 Ok(k) => k,
                 Err(e) => {
@@ -482,15 +651,16 @@ fn main() -> ExitCode {
                             return ExitCode::from(1);
                         }
                     }
+                    let all_probes = out.all_probe_reports();
                     if let Some(sp) = sarif_out {
-                        let sarif = check_to_sarif(&out.check, out.probe.as_ref()).to_pretty();
+                        let sarif = check_to_sarif(&out.check, &all_probes).to_pretty();
                         if let Err(e) = write_artifact_file(&sp, &sarif) {
                             eprintln!("error: {e}");
                             return ExitCode::from(1);
                         }
                     }
                     if let Some(hp) = html_out {
-                        let html = check_to_html(&out.check, out.probe.as_ref());
+                        let html = check_to_html(&out.check, &all_probes);
                         if let Err(e) = write_artifact_file(&hp, &html) {
                             eprintln!("error: {e}");
                             return ExitCode::from(1);
@@ -514,31 +684,54 @@ fn main() -> ExitCode {
             }
         }
         "check" => {
-            let sub = &args[2..];
-            let Some(repo) = flag_val(sub, "--repo") else {
+            let parsed = match parse_flags(
+                &args[2..],
+                &["--git", "--staged", "--apply", "--json"],
+                &[
+                    "--repo",
+                    "--manifest",
+                    "--overlay",
+                    "--patch",
+                    "--candidate",
+                    "--receipt",
+                    "--sarif",
+                    "--html",
+                    "--target-dir",
+                    "--sign-key",
+                ],
+                false,
+                0,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let Some(repo) = parsed.val("--repo") else {
                 eprintln!("error: missing --repo");
                 usage();
                 return ExitCode::from(2);
             };
-            let Some(manifest) = flag_val(sub, "--manifest") else {
+            let Some(manifest) = parsed.val("--manifest") else {
                 eprintln!("error: missing --manifest");
                 usage();
                 return ExitCode::from(2);
             };
-            let source = match parse_candidate_source(sub) {
+            let source = match parse_candidate_source(&parsed) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(2);
                 }
             };
-            let apply = has_flag(sub, "--apply");
-            let json_mode = has_flag(sub, "--json");
-            let receipt_out = flag_val(sub, "--receipt");
-            let sarif_out = flag_val(sub, "--sarif");
-            let html_out = flag_val(sub, "--html");
-            let target_dir = flag_val(sub, "--target-dir").map(PathBuf::from);
-            let sign_key_path = flag_val(sub, "--sign-key").map(PathBuf::from);
+            let apply = parsed.has("--apply");
+            let json_mode = parsed.has("--json");
+            let receipt_out = parsed.val("--receipt");
+            let sarif_out = parsed.val("--sarif");
+            let html_out = parsed.val("--html");
+            let target_dir = parsed.val("--target-dir").map(PathBuf::from);
+            let sign_key_path = parsed.val("--sign-key").map(PathBuf::from);
             let sign_key = match load_sign_key(sign_key_path.as_deref()) {
                 Ok(k) => k,
                 Err(e) => {
@@ -564,14 +757,14 @@ fn main() -> ExitCode {
                         }
                     }
                     if let Some(sp) = sarif_out {
-                        let sarif = check_to_sarif(&out, None).to_pretty();
+                        let sarif = check_to_sarif(&out, &[]).to_pretty();
                         if let Err(e) = write_artifact_file(&sp, &sarif) {
                             eprintln!("error: {e}");
                             return ExitCode::from(1);
                         }
                     }
                     if let Some(hp) = html_out {
-                        let html = check_to_html(&out, None);
+                        let html = check_to_html(&out, &[]);
                         if let Err(e) = write_artifact_file(&hp, &html) {
                             eprintln!("error: {e}");
                             return ExitCode::from(1);
@@ -600,12 +793,24 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             let action = args[2].as_str();
-            let sub = &args[3..];
-            let repo = flag_val(sub, "--repo").unwrap_or_else(|| ".".into());
             match action {
                 "install" => {
-                    let manifest = flag_val(sub, "--manifest").unwrap_or_else(|| "verso.json".into());
-                    let force = has_flag(sub, "--force");
+                    let parsed = match parse_flags(
+                        &args[3..],
+                        &["--force"],
+                        &["--repo", "--manifest"],
+                        false,
+                        0,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            return ExitCode::from(2);
+                        }
+                    };
+                    let repo = parsed.val("--repo").unwrap_or_else(|| ".".into());
+                    let manifest = parsed.val("--manifest").unwrap_or_else(|| "verso.json".into());
+                    let force = parsed.has("--force");
                     let exe = env::current_exe()
                         .and_then(fs::canonicalize)
                         .unwrap_or_else(|_| PathBuf::from("verso"));
@@ -620,20 +825,30 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                "uninstall" => match uninstall_pre_commit_hook(Path::new(&repo)) {
-                    Ok(true) => {
-                        println!("removed verso pre-commit hook");
-                        ExitCode::SUCCESS
+                "uninstall" => {
+                    let parsed = match parse_flags(&args[3..], &[], &["--repo"], false, 0) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            return ExitCode::from(2);
+                        }
+                    };
+                    let repo = parsed.val("--repo").unwrap_or_else(|| ".".into());
+                    match uninstall_pre_commit_hook(Path::new(&repo)) {
+                        Ok(true) => {
+                            println!("removed verso pre-commit hook");
+                            ExitCode::SUCCESS
+                        }
+                        Ok(false) => {
+                            println!("no verso pre-commit hook installed");
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            ExitCode::from(1)
+                        }
                     }
-                    Ok(false) => {
-                        println!("no verso pre-commit hook installed");
-                        ExitCode::SUCCESS
-                    }
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        ExitCode::from(1)
-                    }
-                },
+                }
                 other => {
                     eprintln!("error: unknown hook action '{other}' (use install or uninstall)");
                     ExitCode::from(2)
@@ -641,19 +856,37 @@ fn main() -> ExitCode {
             }
         }
         "mcp" => {
-            let sub = &args[2..];
-            let Some(repo) = flag_val(sub, "--repo") else {
+            let parsed = match parse_flags(
+                &args[2..],
+                &["--allow-apply"],
+                &[
+                    "--repo",
+                    "--manifest",
+                    "--receipt-dir",
+                    "--target-dir",
+                    "--sign-key",
+                ],
+                false,
+                0,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let Some(repo) = parsed.val("--repo") else {
                 eprintln!("error: verso mcp requires --repo <dir>");
                 return ExitCode::from(2);
             };
-            let Some(manifest) = flag_val(sub, "--manifest") else {
+            let Some(manifest) = parsed.val("--manifest") else {
                 eprintln!("error: verso mcp requires --manifest <verso.json>");
                 return ExitCode::from(2);
             };
-            let allow_apply = has_flag(sub, "--allow-apply");
-            let receipt_dir = flag_val(sub, "--receipt-dir").map(PathBuf::from);
-            let target_dir = flag_val(sub, "--target-dir").map(PathBuf::from);
-            let sign_key_path = flag_val(sub, "--sign-key").map(PathBuf::from);
+            let allow_apply = parsed.has("--allow-apply");
+            let receipt_dir = parsed.val("--receipt-dir").map(PathBuf::from);
+            let target_dir = parsed.val("--target-dir").map(PathBuf::from);
+            let sign_key_path = parsed.val("--sign-key").map(PathBuf::from);
             let sign_key = match load_sign_key(sign_key_path.as_deref()) {
                 Ok(k) => k,
                 Err(e) => {
@@ -677,14 +910,27 @@ fn main() -> ExitCode {
             }
         }
         "verify-receipt" => {
-            if args.len() < 3 {
+            let parsed = match parse_flags(
+                &args[2..],
+                &[],
+                &["--manifest", "--repo", "--sign-key"],
+                false,
+                1,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let Some(rpath_s) = parsed.positionals.first() else {
                 usage();
                 return ExitCode::from(2);
-            }
-            let rpath = PathBuf::from(&args[2]);
-            let mpath = flag_val(&args[3..], "--manifest").map(PathBuf::from);
-            let repopath = flag_val(&args[3..], "--repo").map(PathBuf::from);
-            let sign_key_path = flag_val(&args[3..], "--sign-key").map(PathBuf::from);
+            };
+            let rpath = PathBuf::from(rpath_s);
+            let mpath = parsed.val("--manifest").map(PathBuf::from);
+            let repopath = parsed.val("--repo").map(PathBuf::from);
+            let sign_key_path = parsed.val("--sign-key").map(PathBuf::from);
             let sign_key = match load_sign_key(sign_key_path.as_deref()) {
                 Ok(k) => k,
                 Err(e) => {
@@ -717,5 +963,46 @@ fn main() -> ExitCode {
             usage();
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn cli_parser_rejects_typos_missing_values_and_supports_equals_syntax() {
+        let p = parse_flags(
+            &svec(&["--repo=/tmp/r", "--sign-key", "k.pem", "--apply"]),
+            &["--apply"],
+            &["--repo", "--sign-key"],
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(p.val("--repo").as_deref(), Some("/tmp/r"));
+        assert_eq!(p.val("--sign-key").as_deref(), Some("k.pem"));
+        assert!(p.has("--apply"));
+
+        // Typo like --sign_key MUST fail closed!
+        assert!(parse_flags(
+            &svec(&["--sign_key", "k.pem"]),
+            &[],
+            &["--sign-key"],
+            false,
+            0
+        )
+        .is_err());
+
+        // Missing value MUST fail closed!
+        assert!(parse_flags(&svec(&["--sign-key"]), &[], &["--sign-key"], false, 0).is_err());
+
+        // Inline -Iinclude syntax supported
+        let pi = parse_flags(&svec(&["-Isrc/inc"]), &[], &["-I"], false, 0).unwrap();
+        assert_eq!(pi.all_vals("-I"), vec!["src/inc"]);
     }
 }

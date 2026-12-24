@@ -108,6 +108,104 @@ fn path_matches(rel: &str, rule: &str) -> bool {
     }
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Match a forbidden pattern against newly added text, catching both exact matches
+/// AND trivial whitespace/newline evasions (e.g. `unsafe{` or `unsafe\n{` for `"unsafe "`,
+/// `system ("sh")` or `system\n("sh")` for `"system("`, `std::process::\nCommand` for `"std::process::Command"`).
+fn forbidden_pattern_matches(text: &str, pat: &str) -> bool {
+    if pat.is_empty() {
+        return false;
+    }
+    let tb = text.as_bytes();
+
+    // 1. Trailing-space keyword patterns (e.g. `"unsafe "`): match identifier token at word boundaries
+    //    so `unsafe{`, `unsafe\n{`, `unsafe(` are caught without false-positiving `is_unsafe`.
+    if let Some(kw) = pat.strip_suffix(' ') {
+        if !kw.is_empty() && kw.bytes().all(is_ident_byte) {
+            let kb = kw.as_bytes();
+            let mut pos = 0;
+            while let Some(off) = text[pos..].find(kw) {
+                let start = pos + off;
+                let end = start + kb.len();
+                let left_ok = start == 0 || !is_ident_byte(tb[start - 1]);
+                let right_ok = end == tb.len() || !is_ident_byte(tb[end]);
+                if left_ok && right_ok {
+                    return true;
+                }
+                pos = start + 1;
+            }
+            return false;
+        }
+    }
+
+    // 2. Call-prefix patterns ending with `(` (e.g. `"system("`, `"popen("`, `"socket("`):
+    //    require left identifier boundary and allow whitespace/newlines before `(`.
+    if let Some(callee) = pat.strip_suffix('(') {
+        if !callee.is_empty() && callee.bytes().all(|b| is_ident_byte(b) || b == b':') {
+            let cb = callee.as_bytes();
+            let mut pos = 0;
+            while let Some(off) = text[pos..].find(callee) {
+                let start = pos + off;
+                let end = start + cb.len();
+                let left_ok = start == 0 || !is_ident_byte(tb[start - 1]);
+                if left_ok {
+                    let mut j = end;
+                    while j < tb.len() && tb[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < tb.len() && tb[j] == b'(' {
+                        return true;
+                    }
+                }
+                pos = start + 1;
+            }
+            return false;
+        }
+    }
+
+    if text.contains(pat) {
+        return true;
+    }
+
+    // 3. Path patterns containing `::` (e.g. `"std::process::Command"`, `"std::net::"`):
+    //    collapse whitespace around `::` to catch line-wrapped qualified paths.
+    if pat.contains("::") {
+        let mut collapsed = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch.is_ascii_whitespace() {
+                // Peek ahead: if next non-ws starts with "::" or collapsed ends with "::", skip ws
+                let ends_colon = collapsed.ends_with("::");
+                if ends_colon {
+                    continue;
+                }
+                let mut clone_it = chars.clone();
+                while let Some(&n) = clone_it.peek() {
+                    if n.is_ascii_whitespace() {
+                        clone_it.next();
+                    } else {
+                        break;
+                    }
+                }
+                if clone_it.next() == Some(':') && clone_it.next() == Some(':') {
+                    continue;
+                }
+                collapsed.push(' ');
+            } else {
+                collapsed.push(ch);
+            }
+        }
+        if collapsed.contains(pat) {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn line_delta(old_bytes: &[u8], new_bytes: &[u8]) -> (usize, usize) {
     let old_s = String::from_utf8_lossy(old_bytes);
     let new_s = String::from_utf8_lossy(new_bytes);
@@ -197,17 +295,28 @@ pub fn evaluate_scope(
         {
             violations.push(format!("SCOPE_OUT_OF_BOUNDS:{rel}"));
         }
-        // 3. Forbidden patterns in newly introduced lines.
+        // 3. Forbidden patterns in newly introduced lines (multiset diff + whitespace/newline evasion check).
         if !manifest.forbidden_patterns.is_empty() && !new_bytes.is_empty() {
             let old_text = String::from_utf8_lossy(&old_bytes);
             let new_text = String::from_utf8_lossy(&new_bytes);
-            let old_set: BTreeSet<&str> = old_text.lines().collect();
+            let mut old_counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for l in old_text.lines() {
+                *old_counts.entry(l).or_insert(0) += 1;
+            }
+            let mut added_lines: Vec<&str> = Vec::new();
             for line in new_text.lines() {
-                if old_set.contains(line) {
-                    continue;
+                if let Some(c) = old_counts.get_mut(line) {
+                    if *c > 0 {
+                        *c -= 1;
+                        continue;
+                    }
                 }
+                added_lines.push(line);
+            }
+            if !added_lines.is_empty() {
+                let added_joined = added_lines.join("\n");
                 for pat in &manifest.forbidden_patterns {
-                    if line.contains(pat.as_str()) {
+                    if forbidden_pattern_matches(&added_joined, pat.as_str()) {
                         violations.push(format!("FORBIDDEN_PATTERN:{rel}:{pat}"));
                     }
                 }
@@ -231,8 +340,10 @@ pub fn evaluate_scope(
     // 4. Atomic paired-change enforcement (BW.16).
     let changed_set: BTreeSet<&str> = changes.iter().map(|c| c.path.as_str()).collect();
     for [a, b] in &manifest.atomic_pairs {
-        let has_a = changed_set.contains(a.as_str());
-        let has_b = changed_set.contains(b.as_str());
+        let na = a.trim_start_matches("./");
+        let nb = b.trim_start_matches("./");
+        let has_a = changed_set.contains(na);
+        let has_b = changed_set.contains(nb);
         if has_a != has_b {
             violations.push(format!("ATOMIC_PAIR_INCOMPLETE:{a}<->{b}"));
         }
@@ -263,4 +374,33 @@ pub fn evaluate_scope(
         total_diff_lines,
         violations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_pattern_catches_whitespace_and_newline_evasions_without_fp() {
+        // Keyword trailing-space pattern `"unsafe "` catches `unsafe{` and `unsafe\n{`
+        assert!(forbidden_pattern_matches("unsafe{ *p }", "unsafe "));
+        assert!(forbidden_pattern_matches("unsafe\n{ *p }", "unsafe "));
+        assert!(forbidden_pattern_matches("unsafe fn bad()", "unsafe "));
+        assert!(!forbidden_pattern_matches("let is_unsafe_mode = true;", "unsafe "));
+
+        // Call-prefix pattern `"system("` catches `system ("sh")` and `system\n("sh")`
+        assert!(forbidden_pattern_matches("system (\"sh\");", "system("));
+        assert!(forbidden_pattern_matches("system\n(\"sh\");", "system("));
+        assert!(!forbidden_pattern_matches("my_system(\"ok\");", "system("));
+
+        // Qualified path pattern catches newline split around `::`
+        assert!(forbidden_pattern_matches(
+            "std::process::\nCommand::new(\"sh\")",
+            "std::process::Command"
+        ));
+        assert!(forbidden_pattern_matches(
+            "use std :: net :: TcpStream;",
+            "std::net::"
+        ));
+    }
 }

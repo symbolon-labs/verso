@@ -116,20 +116,47 @@ def ann_name(node):
         return "any"
     if isinstance(node, ast.Name):
         return node.id
-    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        left = ann_name(node.left)
+        right = ann_name(node.right)
+        return right if left.lower() == "none" else left
+    if isinstance(node, ast.Subscript):
+        base = ann_name(node.value)
         inner = ann_name(node.slice)
-        return f"{{node.value.id}}[{{inner}}]"
+        if base.lower() == "optional":
+            return inner
+        return f"{{base}}[{{inner}}]"
     return "any"
 
-def infer_kind(pname, ann):
+def infer_default_kind(dnode):
+    if isinstance(dnode, ast.Constant):
+        if isinstance(dnode.value, bool): return "bool"
+        if isinstance(dnode.value, int): return "int"
+        if isinstance(dnode.value, float): return "float"
+        if isinstance(dnode.value, str): return "str"
+        if isinstance(dnode.value, bytes): return "bytes"
+    if isinstance(dnode, ast.List) and dnode.elts:
+        first = dnode.elts[0]
+        if isinstance(first, ast.Constant):
+            if isinstance(first.value, float): return "flist"
+            if isinstance(first.value, int): return "ilist"
+    return None
+
+def infer_kind(pname, ann, default_node=None):
     a = ann.lower()
     if a in ("int",): return "int"
     if a in ("float",): return "float"
     if a in ("bool",): return "bool"
     if a in ("str",): return "str"
     if a in ("bytes", "bytearray"): return "bytes"
-    if a in ("list[float]", "sequence[float]"): return "flist"
-    if a in ("list[int]", "sequence[int]"): return "ilist"
+    if a in ("list[float]", "sequence[float]", "tuple[float]"): return "flist"
+    if a in ("list[int]", "sequence[int]", "tuple[int]"): return "ilist"
+    if default_node is not None:
+        dk = infer_default_kind(default_node)
+        if dk is not None:
+            return dk
     n = pname.lower()
     if any(k in n for k in ("str", "text", "name", "url", "path", "raw", "line", "query", "pat", "msg")):
         return "str"
@@ -214,6 +241,9 @@ def main():
     total_exec_lines = 0
     for idx_f, tpath in enumerate(TARGETS):
         p = pathlib.Path(tpath).resolve()
+        parent_s = str(p.parent)
+        if parent_s not in sys.path:
+            sys.path.insert(0, parent_s)
         target_canon.add(str(p))
         src = p.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(p))
@@ -233,7 +263,13 @@ def main():
                 fn = getattr(mod, node.name, None)
                 if not callable(fn):
                     continue
-                kinds = [infer_kind(a.arg, ann_name(a.annotation)) for a in node.args.args]
+                n_args = len(node.args.args)
+                n_defs = len(node.args.defaults)
+                pad_defs = [None] * (n_args - n_defs) + list(node.args.defaults)
+                kinds = [
+                    infer_kind(a.arg, ann_name(a.annotation), d)
+                    for a, d in zip(node.args.args, pad_defs)
+                ]
                 fn_entries.append((node.name, fn, kinds, str(p)))
 
     if not fn_entries:
@@ -390,14 +426,45 @@ pub fn run_python_probe(
     py_read_dirs.push(canon_td.to_string_lossy().into_owned());
 
     let res = (|| -> Result<ProbeReport, String> {
-        // Stage copies of target .py files inside td so sandbox only needs read access to td + py runtime
+        // Stage target .py files (plus sibling .py modules per distinct parent dir) into isolated
+        // per-dir subdirs inside canon_td so local imports work and identical basenames never collide.
         let mut staged = Vec::new();
+        let mut dir_map: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
         for (i, pf) in py_files.iter().enumerate() {
+            let parent_key = pf
+                .parent()
+                .and_then(|p| fs::canonicalize(p).ok())
+                .unwrap_or_else(|| PathBuf::from(format!("_orphan_{i}")));
+            let stage_dir = if let Some(existing) = dir_map.get(&parent_key) {
+                existing.clone()
+            } else {
+                let d = canon_td.join(format!("pkg_{}", dir_map.len()));
+                fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                if parent_key.is_dir() {
+                    if let Ok(rd) = fs::read_dir(&parent_key) {
+                        for ent in rd.flatten() {
+                            let sp = ent.path();
+                            if let Ok(meta) = fs::symlink_metadata(&sp) {
+                                if meta.is_file()
+                                    && !meta.file_type().is_symlink()
+                                    && sp.extension().and_then(|e| e.to_str()) == Some("py")
+                                {
+                                    if let Some(name) = sp.file_name() {
+                                        let _ = fs::copy(&sp, d.join(name));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                dir_map.insert(parent_key, d.clone());
+                d
+            };
             let fname = pf
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| format!("target_{i}.py"));
-            let dst = canon_td.join(&fname);
+            let dst = stage_dir.join(&fname);
             let bytes = fs::read(pf)
                 .map_err(|e| format!("failed to read {}: {e}", pf.display()))?;
             fs::write(&dst, &bytes).map_err(|e| e.to_string())?;

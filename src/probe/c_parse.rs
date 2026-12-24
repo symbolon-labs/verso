@@ -3,12 +3,32 @@
 use super::{CFuncSig, CParam, CType};
 use std::collections::BTreeSet;
 
+/// Strip `/* ... */` and `// ...` comments while preserving string and char literals intact
+/// (so strings like `"http://example.com"` or `"/*"` never corrupt parsing).
 fn strip_c_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0;
     while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            out.push(q as char);
+            i += 1;
+            while i < bytes.len() {
+                out.push(bytes[i] as char);
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    out.push(bytes[i] as char);
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 if bytes[i] == b'\n' {
@@ -104,30 +124,39 @@ fn parse_c_type(raw: &str, is_return: bool) -> Option<CType> {
         "unsigned" | "unsigned int" => Some(CType::UInt),
         "float" => Some(CType::Float),
         "double" => Some(CType::Double),
-        "const uint8_t*" | "const unsigned char*" => Some(CType::ConstU8Ptr),
-        "const void*" => Some(CType::ConstVoidPtr),
-        "const char*" => {
+        "const uint8_t*"
+        | "const unsigned char*"
+        | "uint8_t const*"
+        | "unsigned char const*"
+        | "const uint8_t*const"
+        | "const unsigned char*const"
+        | "uint8_t const*const"
+        | "unsigned char const*const" => Some(CType::ConstU8Ptr),
+        "const void*" | "void const*" | "const void*const" | "void const*const" => {
+            Some(CType::ConstVoidPtr)
+        }
+        "const char*" | "char const*" | "const char*const" | "char const*const" => {
             if is_return {
                 Some(CType::OpaquePtr)
             } else {
                 Some(CType::ConstCharPtr)
             }
         }
-        "uint8_t*" | "unsigned char*" => {
+        "uint8_t*" | "unsigned char*" | "uint8_t*const" | "unsigned char*const" => {
             if is_return {
                 Some(CType::OpaquePtr)
             } else {
                 Some(CType::U8MutPtr)
             }
         }
-        "char*" => {
+        "char*" | "char*const" => {
             if is_return {
                 Some(CType::OpaquePtr)
             } else {
                 Some(CType::CharMutPtr)
             }
         }
-        "void*" => {
+        "void*" | "void*const" => {
             if is_return {
                 Some(CType::OpaquePtr)
             } else {
@@ -170,22 +199,60 @@ fn split_c_param(p: &str) -> Option<CParam> {
     })
 }
 
-/// Extract probeable non-static C function definitions from a C source string.
+fn is_extern_c_block_header(raw_header: &str) -> bool {
+    let joined: String = raw_header
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let norm = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+    norm == "extern \"C\""
+}
+
+/// Extract probeable non-static C/C++ function definitions from source text.
+/// Ignores braces inside string/char literals and unwraps top-level `extern "C" { ... }` blocks.
 pub fn parse_c_functions(src: &str) -> Vec<CFuncSig> {
     let clean = strip_c_comments(src);
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let chars: Vec<char> = clean.chars().collect();
     let mut depth = 0usize;
+    let mut extern_c_depths: Vec<usize> = Vec::new();
     let mut stmt_start = 0usize;
     let mut i = 0usize;
+    let mut in_quote: Option<char> = None;
 
     while i < chars.len() {
-        match chars[i] {
+        let ch = chars[i];
+        if let Some(q) = in_quote {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        let at_top = depth == extern_c_depths.len();
+        match ch {
             '{' => {
-                if depth == 0 {
+                if at_top {
                     let header: String = chars[stmt_start..i].iter().collect();
-                    if let Some(sig) = try_parse_c_header(&header) {
+                    if is_extern_c_block_header(&header) {
+                        depth += 1;
+                        extern_c_depths.push(depth);
+                        stmt_start = i + 1;
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(sig) = try_parse_c_header(&header, !extern_c_depths.is_empty()) {
                         if sig.name != "main" && seen.insert(sig.name.clone()) {
                             out.push(sig);
                         }
@@ -194,12 +261,15 @@ pub fn parse_c_functions(src: &str) -> Vec<CFuncSig> {
                 depth += 1;
             }
             '}' => {
+                if extern_c_depths.last().copied() == Some(depth) {
+                    extern_c_depths.pop();
+                }
                 depth = depth.saturating_sub(1);
-                if depth == 0 {
+                if depth == extern_c_depths.len() {
                     stmt_start = i + 1;
                 }
             }
-            ';' if depth == 0 => {
+            ';' if at_top => {
                 stmt_start = i + 1;
             }
             _ => {}
@@ -209,13 +279,18 @@ pub fn parse_c_functions(src: &str) -> Vec<CFuncSig> {
     out
 }
 
-fn try_parse_c_header(raw_header: &str) -> Option<CFuncSig> {
+fn try_parse_c_header(raw_header: &str, in_extern_c_block: bool) -> Option<CFuncSig> {
     let lines: Vec<&str> = raw_header
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect();
     let joined = lines.join(" ");
-    let s = joined.trim();
+    let mut s = joined.trim();
+    let mut is_extern_c = in_extern_c_block;
+    if let Some(rest) = s.strip_prefix("extern \"C\"") {
+        s = rest.trim();
+        is_extern_c = true;
+    }
     if s.is_empty()
         || s.starts_with("static ")
         || s.contains(" static ")
@@ -249,9 +324,15 @@ fn try_parse_c_header(raw_header: &str) -> Option<CFuncSig> {
     let before = s[..open].trim();
     let params_str = s[open + 1..close].trim();
 
-    let last_ws = before.rfind(char::is_whitespace)?;
-    let ret_str = before[..last_ws].trim();
-    let fname = before[last_ws..].trim();
+    // Handle both `char * fn(...)` AND pointer-attached `char *fn(...)` / `cJSON *parse(...)`
+    let last_ws = before.rfind(char::is_whitespace);
+    let last_star = before.rfind('*');
+    let (ret_str, fname) = match (last_star, last_ws) {
+        (Some(st), Some(ws)) if st > ws => (before[..=st].trim(), before[st + 1..].trim()),
+        (Some(st), None) => (before[..=st].trim(), before[st + 1..].trim()),
+        (_, Some(ws)) => (before[..ws].trim(), before[ws..].trim()),
+        (None, None) => return None,
+    };
     if fname.is_empty() || !fname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;
     }
@@ -271,6 +352,7 @@ fn try_parse_c_header(raw_header: &str) -> Option<CFuncSig> {
         name: fname.to_string(),
         ret,
         params,
+        is_extern_c,
     };
     classify_c_sig(&sig)?;
     Some(sig)
@@ -444,7 +526,7 @@ pub(super) fn c_fmt_expr(t: &CType, var: &str) -> String {
         CType::SizeT => format!("printf(\"%zu\", {var});"),
         CType::Int => format!("printf(\"%d\", {var});"),
         CType::UInt => format!("printf(\"%u\", {var});"),
-        CType::Float | CType::Double => format!("printf(\"%.6g\", (double){var});"),
+        CType::Float | CType::Double => format!("verso_print_f64((double)({var}));"),
         _ => "printf(\"ptr\");".into(),
     }
 }
@@ -463,6 +545,36 @@ pub(super) fn emit_c_call_and_ret(sig: &CFuncSig, call_args: &str, suffix: &str)
             call_args,
             c_fmt_expr(&sig.ret, "r")
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_strings_braces_pointer_names_east_const_and_extern_c() {
+        let src = r#"
+            const char *url_hint(int x) {
+                const char *u = "http://example.com/*not_a_comment*/{";
+                char c = '{';
+                return (x > 0 && c) ? u : NULL;
+            }
+            extern "C" {
+                char *east_dup(char const *s) {
+                    return (char *)s;
+                }
+            }
+            int32_t after_literals(int32_t a, int32_t b) {
+                return a - b;
+            }
+        "#;
+        let sigs = parse_c_functions(src);
+        let names: Vec<&str> = sigs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["url_hint", "east_dup", "after_literals"]);
+        assert!(!sigs[0].is_extern_c);
+        assert!(sigs[1].is_extern_c);
+        assert!(!sigs[2].is_extern_c);
     }
 }
 

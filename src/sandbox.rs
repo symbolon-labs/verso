@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,6 +13,72 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Maximum bytes retained per stdout/stderr pipe to prevent OOM from runaway child output.
+const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+/// Tail bytes preserved when a stream exceeds `MAX_CAPTURE_BYTES` so crash diagnostics survive.
+const TRUNCATED_TAIL_BYTES: usize = 8 * 1024;
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: POSIX kill(-pgid, SIGKILL) terminates the child's isolated process group
+        // created via `CommandExt::process_group(0)`.
+        unsafe {
+            let _ = kill(-(pid as i32), 9);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
+fn read_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    let mut tail = Vec::new();
+
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !truncated {
+                    let rem = cap.saturating_sub(out.len());
+                    if n <= rem {
+                        out.extend_from_slice(&chunk[..n]);
+                    } else {
+                        out.extend_from_slice(&chunk[..rem]);
+                        truncated = true;
+                        tail.extend_from_slice(&chunk[rem..n]);
+                        if tail.len() > TRUNCATED_TAIL_BYTES {
+                            let drop_n = tail.len() - TRUNCATED_TAIL_BYTES;
+                            tail.drain(..drop_n);
+                        }
+                    }
+                } else {
+                    tail.extend_from_slice(&chunk[..n]);
+                    if tail.len() > TRUNCATED_TAIL_BYTES {
+                        let drop_n = tail.len() - TRUNCATED_TAIL_BYTES;
+                        tail.drain(..drop_n);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    if truncated {
+        out.extend_from_slice(b"\n... [verso: output truncated] ...\n");
+        out.extend_from_slice(&tail);
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 pub struct ExecResult {
@@ -59,6 +127,13 @@ pub fn build_seatbelt_profile(binary: &Path, extra_read_dirs: &[PathBuf]) -> Str
          (deny default)\n\
          (allow sysctl-read)\n\
          (allow mach-lookup)\n\
+         (deny mach-lookup\n\
+             (global-name \"com.apple.pasteboard.1\")\n\
+             (global-name \"com.apple.pboard\")\n\
+             (global-name \"com.apple.SecurityServer\")\n\
+             (global-name \"com.apple.securityd.xpc\")\n\
+             (global-name \"com.apple.security.agent\")\n\
+             (global-name \"com.apple.coreservices.launchservicesd\"))\n\
          (allow file-read* file-map-executable\n\
              (subpath \"/usr\")\n\
              (subpath \"/System\")\n\
@@ -125,7 +200,7 @@ pub fn run_command(
             profile_tmp = Some(sb_path.clone());
 
             let mut c = Command::new("/usr/bin/sandbox-exec");
-            c.arg("-f").arg(&sb_path).arg(&canon_bin);
+            c.arg("-f").arg(&sb_path).arg("--").arg(&canon_bin);
             for a in &cmd[1..] {
                 c.arg(a);
             }
@@ -134,7 +209,10 @@ pub fn run_command(
                 .env("LC_ALL", "C")
                 .env("HOME", "/nonexistent")
                 .env("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=1")
-                .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1");
+                .env(
+                    "UBSAN_OPTIONS",
+                    "print_stacktrace=1:halt_on_error=1:abort_on_error=1",
+                );
             for (k, v) in env_overrides {
                 c.env(k, v);
             }
@@ -175,7 +253,10 @@ pub fn run_command(
                 .env("LC_ALL", "C")
                 .env("HOME", "/nonexistent")
                 .env("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=1")
-                .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1");
+                .env(
+                    "UBSAN_OPTIONS",
+                    "print_stacktrace=1:halt_on_error=1:abort_on_error=1",
+                );
             for (k, v) in env_overrides {
                 c.env(k, v);
             }
@@ -209,23 +290,21 @@ fn spawn_and_capture(
     timeout_secs: u64,
     profile_tmp: Option<PathBuf>,
 ) -> Result<ExecResult, String> {
+    #[cfg(unix)]
+    {
+        proc.process_group(0);
+    }
+
     let mut child = proc
         .spawn()
         .map_err(|e| format!("failed to spawn '{cmd_label}': {e}"))?;
+    let child_pid = child.id();
 
-    let mut out_pipe = child.stdout.take().ok_or("missing stdout pipe")?;
-    let mut err_pipe = child.stderr.take().ok_or("missing stderr pipe")?;
+    let out_pipe = child.stdout.take().ok_or("missing stdout pipe")?;
+    let err_pipe = child.stderr.take().ok_or("missing stderr pipe")?;
 
-    let t_out = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let t_err = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf);
-        buf
-    });
+    let t_out = thread::spawn(move || read_capped(out_pipe, MAX_CAPTURE_BYTES));
+    let t_err = thread::spawn(move || read_capped(err_pipe, MAX_CAPTURE_BYTES));
 
     let deadline = Duration::from_secs(timeout_secs);
     let mut timed_out = false;
@@ -236,6 +315,7 @@ fn spawn_and_capture(
             Ok(None) => {
                 if start.elapsed() >= deadline {
                     timed_out = true;
+                    kill_process_group(child_pid);
                     let _ = child.kill();
                     break child
                         .wait()
@@ -254,6 +334,10 @@ fn spawn_and_capture(
             Err(e) => return Err(format!("wait error: {e}")),
         }
     };
+
+    // Reap any lingering backgrounded grandchildren in the child's process group so
+    // inherited stdout/stderr pipe FDs cannot hang `t_out.join()` / `t_err.join()`.
+    kill_process_group(child_pid);
 
     let stdout = t_out.join().unwrap_or_default();
     let stderr = t_err.join().unwrap_or_default();
@@ -276,9 +360,41 @@ fn spawn_and_capture(
     })
 }
 
+/// Safe subdirectories/files inside Cargo home (`credentials` and `credentials.toml` are NEVER exposed).
+const CARGO_SAFE_ENTRIES: &[&str] = &[
+    "bin",
+    "registry",
+    "git",
+    "config.toml",
+    "config",
+    ".package-cache",
+    ".global-cache",
+    ".package-cache-mutate",
+];
+
+fn collect_cargo_homes() -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home).join(".cargo");
+        if p.exists() {
+            homes.push(fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    if let Ok(ch) = std::env::var("CARGO_HOME") {
+        let p = PathBuf::from(ch);
+        if p.exists() {
+            homes.push(fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    homes.sort();
+    homes.dedup();
+    homes
+}
+
 /// Generate a macOS Seatbelt `(deny default)` profile for multi-process workspace workloads
 /// (build-time compilation such as `cargo test --no-run` / `clang`, or caged agent execution).
-/// Writes are strictly confined to `writable_dirs`; `deny_paths` (e.g. live repo) are explicitly blocked.
+/// Writes are strictly confined to `writable_dirs`; `deny_paths` (e.g. live repo) and Cargo
+/// credentials (`credentials`, `credentials.toml`) are explicitly blocked.
 fn build_workspace_seatbelt_profile(
     writable_dirs: &[PathBuf],
     extra_read_dirs: &[PathBuf],
@@ -291,7 +407,7 @@ fn build_workspace_seatbelt_profile(
 
     if let Ok(home) = std::env::var("HOME") {
         let hp = PathBuf::from(&home);
-        for sub in [".rustup", ".cargo", ".cache/zig"] {
+        for sub in [".rustup", ".cache/zig"] {
             let p = hp.join(sub);
             if let Ok(cp) = fs::canonicalize(&p) {
                 reads.push_str(&format!(
@@ -301,14 +417,34 @@ fn build_workspace_seatbelt_profile(
             }
         }
     }
-    for env_dir in ["RUSTUP_HOME", "CARGO_HOME"] {
-        if let Ok(val) = std::env::var(env_dir) {
-            if let Ok(cp) = fs::canonicalize(&val) {
+    if let Ok(val) = std::env::var("RUSTUP_HOME") {
+        if let Ok(cp) = fs::canonicalize(&val) {
+            reads.push_str(&format!(
+                "    (subpath \"{}\")\n",
+                seat_escape(&cp.to_string_lossy())
+            ));
+        }
+    }
+    // Allow Cargo toolchain/cache subdirs while explicitly denying Cargo credential files!
+    for ch in collect_cargo_homes() {
+        let ch_esc = seat_escape(&ch.to_string_lossy());
+        reads.push_str(&format!("    (literal \"{ch_esc}\")\n"));
+        for sub in CARGO_SAFE_ENTRIES {
+            let sub_p = ch.join(sub);
+            if sub_p.exists() {
+                let cp = fs::canonicalize(&sub_p).unwrap_or(sub_p);
                 reads.push_str(&format!(
                     "    (subpath \"{}\")\n",
                     seat_escape(&cp.to_string_lossy())
                 ));
             }
+        }
+        for cred in ["credentials", "credentials.toml", "credentials.d"] {
+            let cp = ch.join(cred);
+            let esc = seat_escape(&cp.to_string_lossy());
+            denies.push_str(&format!(
+                "(deny file-read* file-write* (subpath \"{esc}\") (literal \"{esc}\"))\n"
+            ));
         }
     }
     for dir in extra_read_dirs {
@@ -343,12 +479,26 @@ fn build_workspace_seatbelt_profile(
     } else {
         ""
     };
+    let net_etc_reads = if allow_network {
+        "    (literal \"/private/etc/hosts\")\n\
+         \x20   (literal \"/private/etc/resolv.conf\")\n\
+         \x20   (literal \"/private/var/run/resolv.conf\")\n"
+    } else {
+        ""
+    };
     format!(
         "(version 1)\n\
          (deny default)\n\
          (allow process*)\n\
          (allow sysctl-read)\n\
          (allow mach-lookup)\n\
+         (deny mach-lookup\n\
+             (global-name \"com.apple.pasteboard.1\")\n\
+             (global-name \"com.apple.pboard\")\n\
+             (global-name \"com.apple.SecurityServer\")\n\
+             (global-name \"com.apple.securityd.xpc\")\n\
+             (global-name \"com.apple.security.agent\")\n\
+             (global-name \"com.apple.coreservices.launchservicesd\"))\n\
          (allow ipc-posix-shm*)\n\
          (allow signal (target self))\n\
          (allow signal (target children))\n\
@@ -361,12 +511,24 @@ fn build_workspace_seatbelt_profile(
              (literal \"/tmp\")\n\
              (literal \"/var\")\n\
              (literal \"/private/var\")\n\
+             (literal \"/etc\")\n\
+             (literal \"/private/etc\")\n\
+             (subpath \"/private/etc/ssl\")\n\
+             (subpath \"/private/etc/paths.d\")\n\
+             (literal \"/private/etc/paths\")\n\
+             (literal \"/private/etc/localtime\")\n\
+             (literal \"/private/etc/protocols\")\n\
+             (literal \"/private/etc/services\")\n\
+             {net_etc_reads}\
              (subpath \"/usr\")\n\
              (subpath \"/bin\")\n\
              (subpath \"/sbin\")\n\
              (subpath \"/System\")\n\
-             (subpath \"/Library\")\n\
-             (subpath \"/private/etc\")\n\
+             (subpath \"/Library/Developer/CommandLineTools\")\n\
+             (subpath \"/Library/Frameworks\")\n\
+             (subpath \"/Library/Apple\")\n\
+             (literal \"/Library/Preferences/com.apple.dt.Xcode.plist\")\n\
+             (literal \"/Library/Preferences/com.apple.dt.CommandLineTools.plist\")\n\
              (subpath \"/private/preboot\")\n\
              (subpath \"/private/var/db\")\n\
              (subpath \"/opt/homebrew\")\n\
@@ -418,10 +580,14 @@ fn apply_sanitized_workspace_env(
             c.env(key, val);
         }
     }
+    let zig_cache = build_tmp.join("zig-cache");
+    let _ = fs::create_dir_all(&zig_cache);
     c.env("TMPDIR", build_tmp)
         .env("TEMP", build_tmp)
         .env("TMP", build_tmp)
-        .env("XDG_CACHE_HOME", build_tmp);
+        .env("XDG_CACHE_HOME", build_tmp)
+        .env("ZIG_GLOBAL_CACHE_DIR", &zig_cache)
+        .env("ZIG_LOCAL_CACHE_DIR", &zig_cache);
     for (k, v) in env_overrides {
         c.env(k, v);
     }
@@ -430,8 +596,8 @@ fn apply_sanitized_workspace_env(
 /// Execute a multi-process workspace workload (build step or caged agent) inside an OS sandbox
 /// (macOS Seatbelt `(deny default)` or Linux `bwrap` allowlist mount namespace), confining ALL
 /// filesystem reads to OS runtime + toolchain + explicit `extra_read_dirs` + `writable_dirs`,
-/// ALL writes strictly to `writable_dirs`, scrubbing inherited host env secrets, and blocking
-/// outbound network unless `allow_network == true`.
+/// ALL writes strictly to `writable_dirs`, scrubbing inherited host env secrets, isolating
+/// PID/IPC/UTS namespaces, and blocking outbound network unless `allow_network == true`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_workspace_sandboxed(
     cmd: &[String],
@@ -474,7 +640,7 @@ pub fn run_workspace_sandboxed(
         profile_tmp = Some(sb_path.clone());
 
         let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.arg("-f").arg(&sb_path).arg(&cmd[0]);
+        c.arg("-f").arg(&sb_path).arg("--").arg(&cmd[0]);
         for a in &cmd[1..] {
             c.arg(a);
         }
@@ -483,9 +649,11 @@ pub fn run_workspace_sandboxed(
         c
     } else if cfg!(target_os = "linux") {
         let mut c = Command::new("bwrap");
-        c.args(["--die-with-parent", "--new-session"]);
-        if !allow_network {
-            c.arg("--unshare-net");
+        // Always isolate PID/IPC/UTS/user/cgroup namespaces so `/proc/<host_pid>/environ`
+        // (including `VERSO_SIGN_KEY` and scrubbed host secrets) is NEVER visible in the cage.
+        c.args(["--unshare-all", "--die-with-parent", "--new-session"]);
+        if allow_network {
+            c.arg("--share-net");
         }
         c.args(["--dev", "/dev", "--proc", "/proc"]);
 
@@ -533,20 +701,27 @@ pub fn run_workspace_sandboxed(
             }
         }
 
-        // 3. Toolchain subdirectories ONLY (mirrors macOS Seatbelt; $HOME itself is NOT mounted).
+        // 3. Toolchain subdirectories ONLY (mirrors macOS Seatbelt; $HOME itself is NOT mounted,
+        //    and Cargo credentials/credentials.toml are NEVER mounted).
         let mut tc_dirs: Vec<PathBuf> = Vec::new();
         if let Ok(home) = std::env::var("HOME") {
             let hp = PathBuf::from(&home);
-            for sub in [".rustup", ".cargo", ".cache/zig"] {
+            for sub in [".rustup", ".cache/zig"] {
                 let p = hp.join(sub);
                 if p.exists() {
                     tc_dirs.push(fs::canonicalize(&p).unwrap_or(p));
                 }
             }
         }
-        for env_dir in ["RUSTUP_HOME", "CARGO_HOME"] {
-            if let Ok(val) = std::env::var(env_dir) {
-                let p = PathBuf::from(&val);
+        if let Ok(val) = std::env::var("RUSTUP_HOME") {
+            let p = PathBuf::from(&val);
+            if p.exists() {
+                tc_dirs.push(fs::canonicalize(&p).unwrap_or(p));
+            }
+        }
+        for ch in collect_cargo_homes() {
+            for sub in CARGO_SAFE_ENTRIES {
+                let p = ch.join(sub);
                 if p.exists() {
                     tc_dirs.push(fs::canonicalize(&p).unwrap_or(p));
                 }
@@ -570,9 +745,17 @@ pub fn run_workspace_sandboxed(
             }
         }
 
-        // 4. Mask any deny_path that falls inside an allowlisted read mount
-        //    (paths outside mounted_reads do not exist in the mount namespace at all).
-        for dp in deny_paths {
+        // 4. Mask any deny_path (and any Cargo credential files) that fall inside an allowlisted read mount.
+        let mut effective_denies: Vec<PathBuf> = deny_paths.to_vec();
+        for ch in collect_cargo_homes() {
+            for cred in ["credentials", "credentials.toml", "credentials.d"] {
+                let cp = ch.join(cred);
+                if cp.exists() {
+                    effective_denies.push(cp);
+                }
+            }
+        }
+        for dp in &effective_denies {
             let cp = fs::canonicalize(dp).unwrap_or_else(|_| dp.clone());
             let overlaps_w = canon_writable
                 .iter()

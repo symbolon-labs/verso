@@ -256,9 +256,26 @@ impl<'a> Parser<'a> {
                     Some(b't') => out.push('\t'),
                     Some(b'u') => {
                         let code = self.parse_hex4()?;
-                        let ch = char::from_u32(code)
-                            .ok_or_else(|| ParseError("invalid unicode escape".into()))?;
-                        out.push(ch);
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            // UTF-16 high surrogate: must be followed by \uXXXX low surrogate
+                            if self.next() != Some(b'\\') || self.next() != Some(b'u') {
+                                return Err(ParseError("unpaired high UTF-16 surrogate".into()));
+                            }
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(ParseError("invalid low UTF-16 surrogate".into()));
+                            }
+                            let cp = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| ParseError("invalid surrogate codepoint".into()))?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err(ParseError("unpaired low UTF-16 surrogate".into()));
+                        } else {
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| ParseError("invalid unicode escape".into()))?;
+                            out.push(ch);
+                        }
                     }
                     _ => return Err(ParseError(format!("bad escape at {}", self.pos))),
                 },
@@ -298,15 +315,32 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
+        // RFC 8259 integer part: either '0' or [1-9][0-9]*
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(ParseError(format!("leading zero in number at {}", self.pos)));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(ParseError(format!("invalid number at {}", self.pos))),
         }
         let mut is_float = false;
         if self.peek() == Some(b'.') {
             is_float = true;
             self.pos += 1;
+            let frac_start = self.pos;
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(ParseError(format!("missing fractional digits at {}", self.pos)));
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -315,8 +349,12 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
+            let exp_start = self.pos;
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(ParseError(format!("missing exponent digits at {}", self.pos)));
             }
         }
         let raw = std::str::from_utf8(&self.bytes[start..self.pos])
@@ -325,6 +363,9 @@ impl<'a> Parser<'a> {
             let v: f64 = raw
                 .parse()
                 .map_err(|_| ParseError(format!("bad float {raw}")))?;
+            if !v.is_finite() {
+                return Err(ParseError(format!("non-finite float {raw}")));
+            }
             Ok(Json::Float(v))
         } else {
             let v: i64 = raw
@@ -439,11 +480,19 @@ mod tests {
             "\"unterminated",
             "\"bad\\xescape\"",
             "\"\\uD800\"",
+            "\"\\uDC00\"",
+            "\"\\uD83D\"",
+            "\"\\uD83D\\u0041\"",
             "\"\\u12\"",
             "\"raw\nnewline\"",
             "{\"k\": 1,}",
             "[1, 2,]",
             "-",
+            "01",
+            "-01",
+            "1.",
+            "1e",
+            "1e+",
             "999999999999999999999999999999999999",
             "{} trailing",
             "tru",
@@ -452,5 +501,9 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "expected error for input: {bad:?}");
         }
+
+        // Valid UTF-16 surrogate pair decodes cleanly (e.g. emoji in MCP payloads)
+        let emoji = parse(r#""hi \uD83D\uDE00!""#).unwrap();
+        assert_eq!(emoji.as_str(), Some("hi 😀!"));
     }
 }

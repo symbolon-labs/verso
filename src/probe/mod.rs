@@ -15,10 +15,15 @@ mod rust_probe;
 
 pub(crate) use c_parse::c_type_str;
 pub use c_parse::parse_c_functions;
-pub(crate) use c_run::{extract_stderr_diagnostic, parse_probe_stream, trim_tail};
+pub(crate) use c_run::{
+    collect_c_read_dirs, compile_c_sandboxed, extract_stderr_diagnostic, parse_probe_stream,
+    trim_tail,
+};
 pub use c_run::{run_c_probe, run_c_probe_with_backend, CcBackend};
 pub use format::{format_probe_report, probe_to_json};
-pub use rust_probe::run_rust_probe;
+pub use rust_probe::{
+    parse_rust_functions, parse_rust_impls, run_rust_probe, run_rust_probe_filtered,
+};
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
@@ -67,11 +72,13 @@ pub struct CFuncSig {
     pub name: String,
     pub ret: CType,
     pub params: Vec<CParam>,
+    pub is_extern_c: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RustType {
     Bool,
+    Char,
     I8,
     I16,
     I32,
@@ -86,6 +93,9 @@ pub enum RustType {
     F64,
     StrSlice,
     ByteSlice,
+    ByteMutSlice,
+    I32Slice,
+    UsizeSlice,
     F32Slice,
     F32MutSlice,
 }
@@ -175,6 +185,10 @@ pub struct ProbeReport {
 pub(super) enum EvoInput {
     Buf(Vec<u8>),
     Str(Vec<u8>),
+    DualStr(Vec<u8>, Vec<u8>),
+    DualBuf(Vec<u8>, Vec<u8>),
+    BufScalar(Vec<u8>, i64),
+    SrcDstCap(Vec<u8>, usize),
     Scalars(Vec<i64>),
 }
 

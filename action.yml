@@ -51,9 +51,9 @@ inputs:
     required: false
     default: "true"
   version:
-    description: "Release tag to download (e.g. v0.8.2) or 'source' to build with cargo"
+    description: "Release tag to download (e.g. v0.8.3) or 'source' to build with cargo"
     required: false
-    default: "v0.8.2"
+    default: "v0.8.3"
 
 outputs:
   sarif-file:
@@ -95,9 +95,27 @@ runs:
         fi
 
         if [[ "${VERSO_VERSION}" != "source" && -n "${ASSET}" ]]; then
-          URL="https://github.com/symbolon-labs/verso/releases/download/${VERSO_VERSION}/${ASSET}"
-          if curl -fsSL "${URL}" -o "${BIN}"; then
+          BASE_URL="https://github.com/symbolon-labs/verso/releases/download/${VERSO_VERSION}"
+          URL="${BASE_URL}/${ASSET}"
+          SUMS="${RUNNER_TEMP}/verso-bin/checksums.txt"
+          if curl -fsSL "${URL}" -o "${BIN}" && curl -fsSL "${BASE_URL}/checksums.txt" -o "${SUMS}"; then
+            EXPECTED="$(awk -v f="${ASSET}" '$2 == f { print $1 }' "${SUMS}")"
+            if [[ -z "${EXPECTED}" ]]; then
+              echo "::error::verso checksum entry for ${ASSET} missing in checksums.txt" >&2
+              exit 1
+            fi
+            if command -v sha256sum >/dev/null 2>&1; then
+              ACTUAL="$(sha256sum "${BIN}" | awk '{ print $1 }')"
+            else
+              ACTUAL="$(shasum -a 256 "${BIN}" | awk '{ print $1 }')"
+            fi
+            if [[ "${ACTUAL}" != "${EXPECTED}" ]]; then
+              echo "::error::verso SHA-256 mismatch for ${ASSET} (expected ${EXPECTED}, got ${ACTUAL})" >&2
+              rm -f "${BIN}"
+              exit 1
+            fi
             chmod +x "${BIN}"
+            echo "Verified verso ${VERSO_VERSION} (${ASSET}) SHA-256: ${ACTUAL}"
             echo "${RUNNER_TEMP}/verso-bin" >> "${GITHUB_PATH}"
             exit 0
           fi
@@ -190,5 +208,7 @@ runs:
 
     - name: Enforce verso verdict
       shell: bash
+      env:
+        VERSO_RC: ${{ steps.run-verso.outputs.exit_code }}
       run: |
-        exit ${{ steps.run-verso.outputs.exit_code }}
+        exit "${VERSO_RC:-1}"

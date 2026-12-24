@@ -14,7 +14,7 @@ use crate::runner::{
     copy_tree, format_terminal_report, run_check_with_options, CandidateSource, CheckOutcome,
 };
 use crate::sandbox::run_workspace_sandboxed;
-use crate::scope::snapshot_tree;
+use crate::scope::{evaluate_scope, snapshot_tree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,6 +71,67 @@ pub struct ProbeStageEntry {
     pub detail: String,
 }
 
+pub(crate) fn is_c_source_rel(rel: &str) -> bool {
+    rel.ends_with(".c")
+        || rel.ends_with(".cpp")
+        || rel.ends_with(".cc")
+        || rel.ends_with(".cxx")
+}
+
+pub(crate) fn is_c_header_rel(rel: &str) -> bool {
+    rel.ends_with(".h")
+        || rel.ends_with(".hpp")
+        || rel.ends_with(".hh")
+        || rel.ends_with(".hxx")
+}
+
+/// Given modified C/C++ header paths, find non-test `.c`/`.cpp`/`.cc`/`.cxx` translation units
+/// under `root` that `#include` any of those headers (falling back to all non-test C/C++ files).
+pub(crate) fn find_c_units_for_headers(
+    root: &Path,
+    all_rels: &BTreeMap<String, String>,
+    changed_headers: &[String],
+) -> Vec<String> {
+    if changed_headers.is_empty() {
+        return Vec::new();
+    }
+    let needles: Vec<String> = changed_headers
+        .iter()
+        .flat_map(|h| {
+            let mut v = vec![h.clone()];
+            if let Some(base) = Path::new(h).file_name().map(|n| n.to_string_lossy().into_owned()) {
+                if !v.contains(&base) {
+                    v.push(base);
+                }
+            }
+            v
+        })
+        .collect();
+
+    let mut all_units = Vec::new();
+    let mut matched = Vec::new();
+    for rel in all_rels.keys() {
+        if rel.starts_with("tests/") || rel.contains("/tests/") || !is_c_source_rel(rel) {
+            continue;
+        }
+        all_units.push(rel.clone());
+        if let Ok(src) = fs::read_to_string(root.join(rel)) {
+            let hits = src.lines().any(|line| {
+                let t = line.trim_start();
+                t.starts_with("#include") && needles.iter().any(|n| t.contains(n.as_str()))
+            });
+            if hits {
+                matched.push(rel.clone());
+            }
+        }
+    }
+    if matched.is_empty() {
+        all_units
+    } else {
+        matched
+    }
+}
+
 #[derive(Debug)]
 pub struct CageOutcome {
     pub agent_isolation: AgentIsolation,
@@ -79,10 +140,18 @@ pub struct CageOutcome {
     pub agent_stderr_tail: String,
     pub check: CheckOutcome,
     pub probe_entries: Vec<ProbeStageEntry>,
-    pub probe: Option<ProbeReport>,
     pub probe_ok: bool,
     pub accepted: bool,
     pub applied: bool,
+}
+
+impl CageOutcome {
+    pub fn all_probe_reports(&self) -> Vec<&ProbeReport> {
+        self.probe_entries
+            .iter()
+            .filter_map(|e| e.report.as_ref())
+            .collect()
+    }
 }
 
 fn classify_probe_result(
@@ -222,12 +291,18 @@ pub fn run_caged_agent(
             }
         };
 
-        // Fail-closed multi-language probing across ALL modified languages (no `else if` drop!)
+        // Enforce host-owned scope & symlink policy BEFORE compiling or probing untrusted agent edits!
+        let pre_scope = evaluate_scope(&manifest, &real_repo, &cage_ws)?;
+        let scope_clean = pre_scope.violations.is_empty();
+
+        // Fail-closed multi-language probing across ALL modified languages (including header-only edits!)
         let mut probe_entries: Vec<ProbeStageEntry> = Vec::new();
-        if enable_probe {
+        if enable_probe && scope_clean {
             let base_snap = snapshot_tree(&real_repo, &manifest.ignore_dirs)?;
             let cand_snap = snapshot_tree(&cage_ws, &manifest.ignore_dirs)?;
             let mut changed_c: Vec<(String, PathBuf)> = Vec::new();
+            let mut changed_c_set: BTreeSet<String> = BTreeSet::new();
+            let mut changed_headers: Vec<String> = Vec::new();
             let mut changed_rs: Vec<(String, PathBuf)> = Vec::new();
             let mut changed_py: Vec<(String, PathBuf)> = Vec::new();
             let mut changed_zig: Vec<(String, PathBuf)> = Vec::new();
@@ -239,14 +314,25 @@ pub fn run_caged_agent(
                 if !is_diff || rel.starts_with("tests/") || rel.contains("/tests/") {
                     continue;
                 }
-                if rel.ends_with(".c") || rel.ends_with(".cpp") || rel.ends_with(".cc") {
-                    changed_c.push((rel.clone(), cage_ws.join(rel)));
+                if is_c_source_rel(rel) {
+                    if changed_c_set.insert(rel.clone()) {
+                        changed_c.push((rel.clone(), cage_ws.join(rel)));
+                    }
+                } else if is_c_header_rel(rel) {
+                    changed_headers.push(rel.clone());
                 } else if rel.ends_with(".rs") {
                     changed_rs.push((rel.clone(), PathBuf::from(rel)));
                 } else if rel.ends_with(".py") {
                     changed_py.push((rel.clone(), cage_ws.join(rel)));
                 } else if rel.ends_with(".zig") {
                     changed_zig.push((rel.clone(), cage_ws.join(rel)));
+                }
+            }
+            if !changed_headers.is_empty() {
+                for unit in find_c_units_for_headers(&cage_ws, &cand_snap, &changed_headers) {
+                    if changed_c_set.insert(unit.clone()) {
+                        changed_c.push((unit.clone(), cage_ws.join(&unit)));
+                    }
                 }
             }
 
@@ -256,6 +342,13 @@ pub fn run_caged_agent(
                     let p = cage_ws.join(sub);
                     if p.is_dir() {
                         incs.push(p);
+                    }
+                }
+                for (_, p) in &changed_c {
+                    if let Some(par) = p.parent() {
+                        if par.is_dir() && !incs.contains(&par.to_path_buf()) {
+                            incs.push(par.to_path_buf());
+                        }
                     }
                 }
                 let rels: Vec<String> = changed_c.iter().map(|(r, _)| r.clone()).collect();
@@ -329,13 +422,6 @@ pub fn run_caged_agent(
         }
         let probe_ok = probe_reject_reasons.is_empty();
 
-        // Pick primary probe report for SARIF/HTML export (preferring failing report first)
-        let primary_probe = probe_entries
-            .iter()
-            .find(|e| e.status == ProbeStatus::Fault)
-            .and_then(|e| e.report.clone())
-            .or_else(|| probe_entries.iter().find_map(|e| e.report.clone()));
-
         let allow_apply_now = apply && probe_ok;
 
         let check = run_check_with_options(
@@ -358,7 +444,6 @@ pub fn run_caged_agent(
             agent_stderr_tail,
             check,
             probe_entries,
-            probe: primary_probe,
             probe_ok,
             accepted,
             applied,

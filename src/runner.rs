@@ -5,11 +5,10 @@ use crate::json::Json;
 use crate::manifest::{BuildProfile, VersoManifest};
 use crate::sandbox::{run_command, run_workspace_sandboxed, verify_canary, CanaryResult};
 use crate::scope::{evaluate_scope, normalize_rel, snapshot_tree, tree_digest, ScopeReport};
-use crate::sha256::{ct_eq, hash_bytes, hmac_sha256_hex, Sha256};
+use crate::sha256::{ct_eq, hash_bytes, hash_file, hmac_sha256_hex, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -161,27 +160,104 @@ pub(crate) fn apply_overlay(overlay: &Path, dst: &Path) -> Result<(), String> {
     rec(overlay, overlay, dst)
 }
 
+fn validate_patch_header_path(raw: &str, strip_p1: bool) -> Result<(), String> {
+    let trimmed = raw
+        .split('\t')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .trim_matches('"');
+    if trimmed == "/dev/null" {
+        return Ok(());
+    }
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') || trimmed.starts_with('~') {
+        return Err(format!("unsafe path in unified diff header: '{trimmed}'"));
+    }
+    let stripped = if strip_p1 {
+        trimmed
+            .split_once('/')
+            .map(|(_, rest)| rest)
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    if stripped.starts_with('/') || stripped.starts_with('\\') {
+        return Err(format!("unsafe stripped path in unified diff header: '{trimmed}'"));
+    }
+    normalize_rel(Path::new(stripped))
+        .map(|_| ())
+        .map_err(|_| format!("path traversal rejected in unified diff: '{trimmed}'"))
+}
+
+fn validate_unified_diff(patch_bytes: &[u8]) -> Result<(), String> {
+    if patch_bytes.contains(&0) {
+        return Err("binary NUL byte rejected in unified diff".into());
+    }
+    let text = std::str::from_utf8(patch_bytes)
+        .map_err(|_| "non-UTF8 unified diff rejected".to_string())?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("--- ") {
+            validate_patch_header_path(rest, true)?;
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            validate_patch_header_path(rest, true)?;
+        } else if let Some(rest) = line.strip_prefix("rename from ") {
+            validate_patch_header_path(rest, false)?;
+        } else if let Some(rest) = line.strip_prefix("rename to ") {
+            validate_patch_header_path(rest, false)?;
+        } else if let Some(rest) = line.strip_prefix("copy from ") {
+            validate_patch_header_path(rest, false)?;
+        } else if let Some(rest) = line.strip_prefix("copy to ") {
+            validate_patch_header_path(rest, false)?;
+        } else if line.starts_with("new file mode 120")
+            || line.starts_with("new mode 120")
+            || line.starts_with("old mode 120")
+        {
+            return Err("symlink mode (120000) rejected in unified diff".into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_unified_diff(patch_path: &Path, stage_repo: &Path) -> Result<(), String> {
     let patch_bytes = fs::read(patch_path)
         .map_err(|e| format!("failed to read patch {}: {e}", patch_path.display()))?;
-    let mut child = Command::new("/usr/bin/patch")
-        .arg("-p1")
-        .arg("--batch")
-        .arg("--forward")
-        .current_dir(stage_repo)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to invoke patch: {e}"))?;
-    use std::io::Write;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&patch_bytes);
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("patch wait error: {e}"))?;
-    if !out.status.success() {
+    validate_unified_diff(&patch_bytes)?;
+
+    let stage_parent = stage_repo.parent().unwrap_or(stage_repo);
+    let patch_tmp = stage_parent.join("patch-tmp");
+    let _ = fs::create_dir_all(&patch_tmp);
+    let staged_patch = patch_tmp.join("candidate.patch");
+    fs::write(&staged_patch, &patch_bytes)
+        .map_err(|e| format!("failed to stage patch: {e}"))?;
+
+    let patch_bin = if Path::new("/usr/bin/patch").is_file() {
+        "/usr/bin/patch"
+    } else {
+        "patch"
+    };
+    let cmd = vec![
+        patch_bin.to_string(),
+        "-p1".into(),
+        "--batch".into(),
+        "--forward".into(),
+        "--no-backup-if-mismatch".into(),
+        "-r".into(),
+        "/dev/null".into(),
+        "-i".into(),
+        staged_patch.to_string_lossy().into_owned(),
+    ];
+    let out = run_workspace_sandboxed(
+        &cmd,
+        stage_repo,
+        &[stage_repo.to_path_buf(), patch_tmp.clone()],
+        &[],
+        &[],
+        &BTreeMap::new(),
+        false,
+        15,
+    )?;
+    let _ = fs::remove_file(&staged_patch);
+    if out.exit_code != 0 || out.timed_out {
         let err_s = truncate_tail(&out.stderr, 400);
         let out_s = truncate_tail(&out.stdout, 400);
         return Err(format!("patch application failed: {out_s} {err_s}"));
@@ -816,8 +892,36 @@ fn apply_verified_changes_impl(
     let phase1: Result<(), String> = (|| {
         for (idx, ch) in scope.changes.iter().enumerate() {
             let dst = base_root.join(&ch.path);
+            let dst_meta = match fs::symlink_metadata(&dst) {
+                Ok(m) => {
+                    if m.file_type().is_symlink() {
+                        return Err(format!("tx refusing to touch symlink {}", ch.path));
+                    }
+                    Some(m)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("tx stat {}: {e}", ch.path)),
+            };
             match ch.status.as_str() {
                 "added" | "modified" => {
+                    if ch.status == "added" && dst_meta.is_some() {
+                        return Err(format!(
+                            "TOCTOU conflict: added file {} already exists on disk",
+                            ch.path
+                        ));
+                    }
+                    if ch.status == "modified" {
+                        if let Some(ref expected_base) = ch.base_sha256 {
+                            let cur_hash = hash_file(&dst)
+                                .map_err(|e| format!("tx TOCTOU hash {}: {e}", ch.path))?;
+                            if cur_hash != *expected_base {
+                                return Err(format!(
+                                    "TOCTOU conflict: {} changed on disk since verification (expected {}, got {cur_hash})",
+                                    ch.path, expected_base
+                                ));
+                            }
+                        }
+                    }
                     let src = stage_repo.join(&ch.path);
                     let bytes =
                         fs::read(&src).map_err(|e| format!("tx read {}: {e}", ch.path))?;
@@ -828,12 +932,13 @@ fn apply_verified_changes_impl(
                             created_dirs.push(parent.to_path_buf());
                         }
                     }
-                    let backup = if dst.exists() {
+                    let backup = if let Some(ref meta) = dst_meta {
                         let bpath = tx_dir.join(format!("orig_{idx}"));
                         let orig = fs::read(&dst)
                             .map_err(|e| format!("tx backup {}: {e}", ch.path))?;
                         fs::write(&bpath, &orig)
                             .map_err(|e| format!("tx write backup {}: {e}", ch.path))?;
+                        let _ = fs::set_permissions(&bpath, meta.permissions());
                         Some(bpath)
                     } else {
                         None
@@ -851,6 +956,11 @@ fn apply_verified_changes_impl(
                         .join(tmp_name);
                     fs::write(&staged_tmp, &bytes)
                         .map_err(|e| format!("tx stage {}: {e}", ch.path))?;
+                    if let Some(ref meta) = dst_meta {
+                        let _ = fs::set_permissions(&staged_tmp, meta.permissions());
+                    } else if let Ok(smeta) = fs::metadata(&src) {
+                        let _ = fs::set_permissions(&staged_tmp, smeta.permissions());
+                    }
                     staged_tmps.push(staged_tmp.clone());
                     actions.push(StagedAction::Replace {
                         dst,
@@ -859,12 +969,25 @@ fn apply_verified_changes_impl(
                         rel: ch.path.clone(),
                     });
                 }
-                "deleted" if dst.exists() => {
+                "deleted" if dst_meta.is_some() => {
+                    if let Some(ref expected_base) = ch.base_sha256 {
+                        let cur_hash = hash_file(&dst)
+                            .map_err(|e| format!("tx TOCTOU hash delete {}: {e}", ch.path))?;
+                        if cur_hash != *expected_base {
+                            return Err(format!(
+                                "TOCTOU conflict: {} changed on disk before delete (expected {}, got {cur_hash})",
+                                ch.path, expected_base
+                            ));
+                        }
+                    }
                     let bpath = tx_dir.join(format!("orig_{idx}"));
                     let orig = fs::read(&dst)
                         .map_err(|e| format!("tx backup delete {}: {e}", ch.path))?;
                     fs::write(&bpath, &orig)
                         .map_err(|e| format!("tx write delete backup {}: {e}", ch.path))?;
+                    if let Some(ref meta) = dst_meta {
+                        let _ = fs::set_permissions(&bpath, meta.permissions());
+                    }
                     actions.push(StagedAction::Delete {
                         dst,
                         backup: bpath,

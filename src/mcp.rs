@@ -6,6 +6,7 @@
 //! passing scope, sanitizer, and OS sandbox checks.
 
 use crate::bdiff::{format_bdiff_report, run_bdiff_repo};
+use crate::cage::{find_c_units_for_headers, is_c_header_rel, is_c_source_rel};
 use crate::json::Json;
 use crate::manifest::VersoManifest;
 use crate::probe::{format_probe_report, run_c_probe, run_rust_probe};
@@ -13,12 +14,15 @@ use crate::probe_py::run_python_probe;
 use crate::probe_zig::run_zig_probe;
 use crate::runner::{format_terminal_report, run_check_with_key, CandidateSource};
 use crate::sandbox::verify_canary;
-use crate::scope::normalize_rel;
-use std::collections::BTreeMap;
+use crate::scope::{normalize_rel, snapshot_tree};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Maximum accepted MCP message payload (16 MiB) to prevent Content-Length OOM DoS.
+const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Framing {
@@ -49,6 +53,12 @@ fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, Framin
                 .trim()
                 .parse()
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad Content-Length"))?;
+            if len > MAX_MCP_MESSAGE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Content-Length {len} exceeds maximum {MAX_MCP_MESSAGE_BYTES} bytes"),
+                ));
+            }
             loop {
                 line.clear();
                 let h = reader.read_line(&mut line)?;
@@ -129,11 +139,11 @@ fn tools_schema() -> Json {
     },
     {
       "name": "verso_probe",
-      "description": "Run zero-test automatic differential and sanitizer probe synthesis (-O0/-O2/-O3/UBSan+ASan for C, debug/release/overflow for Rust) inside the OS sandbox on target source files.",
+      "description": "Run zero-test automatic differential and sanitizer probe synthesis across C/C++, Rust, Python, and Zig inside the OS sandbox on target source files.",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository-relative .c or .rs source file paths to probe" }
+          "paths": { "type": "array", "items": { "type": "string" }, "description": "Repository-relative .c, .cpp, .cc, .cxx, .h, .hpp, .rs, .py, or .zig source file paths to probe" }
         },
         "required": ["paths"],
         "additionalProperties": false
@@ -213,6 +223,8 @@ fn handle_probe(repo: &Path, args: &Json, target_dir: Option<&Path>) -> Json {
         return tool_result("error: missing required array field 'paths'".into(), true);
     };
     let mut c_files: Vec<PathBuf> = Vec::new();
+    let mut c_set: BTreeSet<String> = BTreeSet::new();
+    let mut c_headers: Vec<String> = Vec::new();
     let mut rs_files: Vec<PathBuf> = Vec::new();
     let mut py_files: Vec<PathBuf> = Vec::new();
     let mut zig_files: Vec<PathBuf> = Vec::new();
@@ -224,16 +236,52 @@ fn handle_probe(repo: &Path, args: &Json, target_dir: Option<&Path>) -> Json {
             Ok(p) => p,
             Err(e) => return tool_result(format!("REJECT: invalid path: {e}"), true),
         };
-        if norm.ends_with(".c") || norm.ends_with(".cpp") || norm.ends_with(".cc") {
-            c_files.push(repo.join(&norm));
+        let full = repo.join(&norm);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return tool_result(format!("REJECT: symlink blocked: {norm}"), true);
+            }
+            Ok(meta) if !meta.is_file() => {
+                return tool_result(format!("REJECT: not a regular file: {norm}"), true);
+            }
+            Err(e) => return tool_result(format!("REJECT: cannot access {norm}: {e}"), true),
+            Ok(_) => {}
+        }
+        if is_c_source_rel(&norm) {
+            if c_set.insert(norm.clone()) {
+                c_files.push(full);
+            }
+        } else if is_c_header_rel(&norm) {
+            c_headers.push(norm);
         } else if norm.ends_with(".rs") {
             rs_files.push(PathBuf::from(&norm));
         } else if norm.ends_with(".py") {
-            py_files.push(repo.join(&norm));
+            py_files.push(full);
         } else if norm.ends_with(".zig") {
-            zig_files.push(repo.join(&norm));
+            zig_files.push(full);
         }
     }
+    if !c_headers.is_empty() {
+        let ignore = vec![
+            ".git".into(),
+            "target".into(),
+            "node_modules".into(),
+            "__pycache__".into(),
+            ".verso-work".into(),
+            ".verso-receipts".into(),
+        ];
+        if let Ok(snap) = snapshot_tree(repo, &ignore) {
+            for unit in find_c_units_for_headers(repo, &snap, &c_headers) {
+                if c_set.insert(unit.clone()) {
+                    c_files.push(repo.join(unit));
+                }
+            }
+        }
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    let mut any_error = false;
+
     if !c_files.is_empty() {
         let mut incs = Vec::new();
         for sub in ["src", "include", "."] {
@@ -242,33 +290,69 @@ fn handle_probe(repo: &Path, args: &Json, target_dir: Option<&Path>) -> Json {
                 incs.push(p);
             }
         }
-        return match run_c_probe(&c_files, &incs, None) {
-            Ok(rep) => tool_result(format_probe_report(&rep), !rep.passed),
-            Err(e) => tool_result(format!("ERROR: {e}"), true),
-        };
+        match run_c_probe(&c_files, &incs, None) {
+            Ok(rep) => {
+                if !rep.passed {
+                    any_error = true;
+                }
+                sections.push(format_probe_report(&rep));
+            }
+            Err(e) => {
+                any_error = true;
+                sections.push(format!("ERROR (c): {e}"));
+            }
+        }
     }
     if !rs_files.is_empty() {
-        return match run_rust_probe(repo, &rs_files, target_dir) {
-            Ok(rep) => tool_result(format_probe_report(&rep), !rep.passed),
-            Err(e) => tool_result(format!("ERROR: {e}"), true),
-        };
+        match run_rust_probe(repo, &rs_files, target_dir) {
+            Ok(rep) => {
+                if !rep.passed {
+                    any_error = true;
+                }
+                sections.push(format_probe_report(&rep));
+            }
+            Err(e) => {
+                any_error = true;
+                sections.push(format!("ERROR (rust): {e}"));
+            }
+        }
     }
     if !py_files.is_empty() {
-        return match run_python_probe(&py_files, None) {
-            Ok(rep) => tool_result(format_probe_report(&rep), !rep.passed),
-            Err(e) => tool_result(format!("ERROR: {e}"), true),
-        };
+        match run_python_probe(&py_files, None) {
+            Ok(rep) => {
+                if !rep.passed {
+                    any_error = true;
+                }
+                sections.push(format_probe_report(&rep));
+            }
+            Err(e) => {
+                any_error = true;
+                sections.push(format!("ERROR (python): {e}"));
+            }
+        }
     }
     if !zig_files.is_empty() {
-        return match run_zig_probe(&zig_files, None) {
-            Ok(rep) => tool_result(format_probe_report(&rep), !rep.passed),
-            Err(e) => tool_result(format!("ERROR: {e}"), true),
-        };
+        match run_zig_probe(&zig_files, None) {
+            Ok(rep) => {
+                if !rep.passed {
+                    any_error = true;
+                }
+                sections.push(format_probe_report(&rep));
+            }
+            Err(e) => {
+                any_error = true;
+                sections.push(format!("ERROR (zig): {e}"));
+            }
+        }
     }
-    tool_result(
-        "ERROR: provide at least one .c, .cpp, .rs, .py, or .zig file in 'paths'".into(),
-        true,
-    )
+    if sections.is_empty() {
+        return tool_result(
+            "ERROR: provide at least one .c, .cpp, .cc, .cxx, .h, .hpp, .rs, .py, or .zig file in 'paths'"
+                .into(),
+            true,
+        );
+    }
+    tool_result(sections.join("\n"), any_error)
 }
 
 fn stage_candidate_from_args(tmp: &Path, args: &Json) -> Result<CandidateSource, String> {
@@ -412,7 +496,7 @@ pub fn serve_stdio(
                 caps.insert("tools".into(), Json::Obj(BTreeMap::new()));
                 let mut info = BTreeMap::new();
                 info.insert("name".into(), Json::Str("verso".into()));
-                info.insert("version".into(), Json::Str("0.8.2".into()));
+                info.insert("version".into(), Json::Str(env!("CARGO_PKG_VERSION").into()));
                 let mut res = BTreeMap::new();
                 res.insert("protocolVersion".into(), Json::Str("2024-11-05".into()));
                 res.insert("capabilities".into(), Json::Obj(caps));

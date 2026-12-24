@@ -100,7 +100,10 @@ int main(void) {
         .map_err(|e| e.to_string())?;
 
         println!("========================================================================");
-        println!("VERSO v0.8.2 LIVE DEMO — Allowlist OS agent cage & builds, fail-closed synthesis, transactional apply, HMAC receipts");
+        println!(
+            "VERSO v{} LIVE DEMO — Allowlist OS agent cage & builds, fail-closed synthesis, transactional apply, HMAC receipts",
+            env!("CARGO_PKG_VERSION")
+        );
         println!("========================================================================\n");
 
         // Case 1: Read-only security header edit (BW.30 C09)

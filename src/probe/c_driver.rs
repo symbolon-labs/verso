@@ -22,7 +22,6 @@ pub(super) fn synthesize_c_driver(
         "#define _POSIX_C_SOURCE 200809L\n\
          #include <inttypes.h>\n\
          #include <limits.h>\n\
-         #include <math.h>\n\
          #include <signal.h>\n\
          #include <stdbool.h>\n\
          #include <stddef.h>\n\
@@ -41,13 +40,26 @@ pub(super) fn synthesize_c_driver(
             .map(|p| format!("{} {}", c_type_str(&p.ty), p.name))
             .collect::<Vec<_>>()
             .join(", ");
+        let linkage = if is_cpp && sig.is_extern_c {
+            "extern \"C\""
+        } else {
+            "extern"
+        };
         s.push_str(&format!(
-            "extern {} {}({});\n",
+            "{linkage} {} {}({});\n",
             c_type_str(&sig.ret),
             sig.name,
             plist
         ));
     }
+    // Header-free IEEE-754 NaN/Inf printer (immune to target repos having their own `src/math.h`!)
+    s.push_str(
+        "\nstatic void verso_print_f64(double v) {\n\
+         \x20   if (v != v) printf(\"NAN\");\n\
+         \x20   else if ((v - v) != 0.0) printf(\"%s\", v < 0.0 ? \"-INF\" : \"INF\");\n\
+         \x20   else printf(\"%.9g\", v);\n\
+         }\n",
+    );
 
     if with_cov_evo {
         let ext_c = if is_cpp { "extern \"C\" " } else { "" };
@@ -233,9 +245,9 @@ static void ring_rec_str1(size_t cid, const char *fn, const uint8_t *p, size_t n
     if (r->alen) memcpy(r->a, p, r->alen);
     g_ring_n++;
 }
-static void ring_rec_str2(size_t cid, const char *fn, const uint8_t *pa, size_t na, const uint8_t *pb, size_t nb) {
+static void ring_rec_str2(size_t cid, const char *fn, const uint8_t *pa, size_t na, const uint8_t *pb, size_t nb, int has_out) {
     RingSlot *r = &g_ring[g_ring_n & (RING_SLOTS - 1u)];
-    r->call_id = cid; r->fname = fn; r->mode = 2;
+    r->call_id = cid; r->fname = fn; r->mode = has_out ? 9 : 2;
     r->alen = na < MAX_BUF_LEN ? na : MAX_BUF_LEN;
     r->blen = nb < MAX_BUF_LEN ? nb : MAX_BUF_LEN;
     if (r->alen) memcpy(r->a, pa, r->alen);
@@ -323,9 +335,10 @@ static void dump_crash_ring(void) {
         rw_str(r->fname); rw_str("(");
         if (r->mode == 1) {
             rw_str("hex:"); rw_hex(r->a, r->alen);
-        } else if (r->mode == 2) {
+        } else if (r->mode == 2 || r->mode == 9) {
             rw_str("hex:"); rw_hex(r->a, r->alen);
             rw_str(", hex:"); rw_hex(r->b, r->blen);
+            if (r->mode == 9) rw_str(", &out");
         } else if (r->mode == 3) {
             rw_str("hex:"); rw_hex(r->a, r->alen);
             rw_str(", "); rw_u64((uint64_t)r->alen);
@@ -678,6 +691,7 @@ static size_t mutate_buf(const EvoBuf *corpus, size_t ccount, uint8_t *out, int 
                     } else {
                         format!("(void){}(pa, pb);", sig.name)
                     };
+                    let has_out_i = if has_out { 1 } else { 0 };
                     s.push_str(&format!(
                         "        if (ccount == 0) {{ corpus[0].len = 1; corpus[0].data[0] = '['; ccount = 1; }}\n\
                                  size_t evo_id = (size_t){fn_idx} * 10000u + 5000u;\n\
@@ -689,18 +703,51 @@ static size_t mutate_buf(const EvoBuf *corpus, size_t ccount, uint8_t *out, int 
                                      size_t mlb = mutate_buf(corpus, ccount, mutb, 1);\n\
                                      char *pa = alloc_exact_cstr(muta, mla);\n\
                                      char *pb = alloc_exact_cstr(mutb, mlb);\n\
-                                     ring_rec_str2(evo_id, \"{}\", muta, mla, mutb, mlb);\n\
+                                     ring_rec_str2(evo_id, \"{}\", muta, mla, mutb, mlb, {has_out_i});\n\
                                      g_new_edges = 0;\n\
                                      {call_stmt}\n\
                                      free(pa); free(pb);\n\
-                                     if (g_new_edges > 0 && ccount < MAX_CORPUS) {{\n\
-                                         corpus[ccount].len = mla; if (mla) memcpy(corpus[ccount].data, muta, mla); ccount++;\n\
+                                     if (g_new_edges > 0) {{\n\
+                                         if (ccount < MAX_CORPUS) {{ corpus[ccount].len = mla; if (mla) memcpy(corpus[ccount].data, muta, mla); ccount++; }}\n\
+                                         printf(\"EVO_STR2 {fn_idx} \"); print_hex(muta, mla); printf(\" \"); print_hex(mutb, mlb); printf(\"\\n\");\n\
                                      }}\n\
                                      evo_id++; evo_n++;\n\
                                  }}\n\
                                  printf(\"COV {fn_idx} %u %u %zu %zu\\n\", g_edges_hit, g_total_edges, evo_n, ccount);\n",
                         sig.name
                     ));
+                } else if let Some(evos) = replay_evo.get(&fn_idx) {
+                    s.push_str(&format!("        call_id = (size_t){fn_idx} * 10000u + 5000u;\n"));
+                    for ev in evos {
+                        if let EvoInput::DualStr(ba, bb) = ev {
+                            s.push_str(&format!(
+                                "        {{ static const uint8_t ea[] = {}; static const uint8_t eb[] = {};\n\
+                                           size_t la = {}, lb = {};\n\
+                                           char *pa = alloc_exact_cstr(ea, la); char *pb = alloc_exact_cstr(eb, lb);\n",
+                                c_hex_array(ba),
+                                c_hex_array(bb),
+                                ba.len(),
+                                bb.len()
+                            ));
+                            if has_out {
+                                s.push_str(&format!(
+                                    "          int outv = 0;\n\
+                                               printf(\"CALL %zu {}(hex:\", call_id); print_hex(ea, la); printf(\", hex:\"); print_hex(eb, lb); printf(\", &out)\\n\");\n\
+                                               {}\n",
+                                    sig.name,
+                                    emit_c_call_and_ret(sig, "pa, pb, &outv", "")
+                                ));
+                            } else {
+                                s.push_str(&format!(
+                                    "          printf(\"CALL %zu {}(hex:\", call_id); print_hex(ea, la); printf(\", hex:\"); print_hex(eb, lb); printf(\")\\n\");\n\
+                                               {}\n",
+                                    sig.name,
+                                    emit_c_call_and_ret(sig, "pa, pb", "")
+                                ));
+                            }
+                            s.push_str("          call_id++; free(pa); free(pb); }\n");
+                        }
+                    }
                 }
             }
             CSigPattern::DualBufTwoLens => {
@@ -758,14 +805,39 @@ static size_t mutate_buf(const EvoBuf *corpus, size_t ccount, uint8_t *out, int 
                                      g_new_edges = 0;\n\
                                      (void){}({ca}pa, ({la_ty})mla, {cb}pb, ({lb_ty})mlb);\n\
                                      free(pa); free(pb);\n\
-                                     if (g_new_edges > 0 && ccount < MAX_CORPUS) {{\n\
-                                         corpus[ccount].len = mla; if (mla) memcpy(corpus[ccount].data, muta, mla); ccount++;\n\
+                                     if (g_new_edges > 0) {{\n\
+                                         if (ccount < MAX_CORPUS) {{ corpus[ccount].len = mla; if (mla) memcpy(corpus[ccount].data, muta, mla); ccount++; }}\n\
+                                         printf(\"EVO_BUF2 {fn_idx} \"); print_hex(muta, mla); printf(\" \"); print_hex(mutb, mlb); printf(\"\\n\");\n\
                                      }}\n\
                                      evo_id++; evo_n++;\n\
                                  }}\n\
                                  printf(\"COV {fn_idx} %u %u %zu %zu\\n\", g_edges_hit, g_total_edges, evo_n, ccount);\n",
                         sig.name, sig.name
                     ));
+                } else if let Some(evos) = replay_evo.get(&fn_idx) {
+                    s.push_str(&format!("        call_id = (size_t){fn_idx} * 10000u + 5000u;\n"));
+                    for ev in evos {
+                        if let EvoInput::DualBuf(ba, bb) = ev {
+                            s.push_str(&format!(
+                                "        {{ static const uint8_t ea[] = {}; static const uint8_t eb[] = {};\n\
+                                           size_t la = {}, lb = {};\n\
+                                           uint8_t *pa = alloc_exact_bytes(ea, la); uint8_t *pb = alloc_exact_bytes(eb, lb);\n\
+                                           printf(\"CALL %zu {}(hex:\", call_id); print_hex(ea, la); printf(\", %zu, hex:\", la); print_hex(eb, lb); printf(\", %zu)\\n\", lb);\n\
+                                           {}\n\
+                                           call_id++; free(pa); free(pb); }}\n",
+                                c_hex_array(ba),
+                                c_hex_array(bb),
+                                ba.len(),
+                                bb.len(),
+                                sig.name,
+                                emit_c_call_and_ret(
+                                    sig,
+                                    &format!("{ca}pa, ({la_ty})la, {cb}pb, ({lb_ty})lb"),
+                                    ""
+                                )
+                            ));
+                        }
+                    }
                 }
             }
             CSigPattern::DualBufLen => {
@@ -1107,14 +1179,32 @@ static size_t mutate_buf(const EvoBuf *corpus, size_t ccount, uint8_t *out, int 
                                      g_new_edges = 0;\n\
                                      (void){}({pcast}pb, ({lty})ml, sv);\n\
                                      free(pb);\n\
-                                     if (g_new_edges > 0 && ccount < MAX_CORPUS) {{\n\
-                                         corpus[ccount].len = ml; if (ml) memcpy(corpus[ccount].data, mut, ml); ccount++;\n\
+                                     if (g_new_edges > 0) {{\n\
+                                         if (ccount < MAX_CORPUS) {{ corpus[ccount].len = ml; if (ml) memcpy(corpus[ccount].data, mut, ml); ccount++; }}\n\
+                                         printf(\"EVO_BUF_SC {fn_idx} \"); print_hex(mut, ml); printf(\" %\" PRId64 \"\\n\", (int64_t)sv);\n\
                                      }}\n\
                                      evo_id++; evo_n++;\n\
                                  }}\n\
                                  printf(\"COV {fn_idx} %u %u %zu %zu\\n\", g_edges_hit, g_total_edges, evo_n, ccount);\n",
                         sig.name, sig.name
                     ));
+                } else if let Some(evos) = replay_evo.get(&fn_idx) {
+                    s.push_str(&format!("        call_id = (size_t){fn_idx} * 10000u + 5000u;\n"));
+                    for ev in evos {
+                        if let EvoInput::BufScalar(bs, sv) = ev {
+                            s.push_str(&format!(
+                                "        {{ static const uint8_t eb[] = {}; size_t el = {};\n\
+                                           uint8_t *pb = alloc_exact_bytes(eb, el); {sty} sv = ({sty})({sv}LL);\n\
+                                           printf(\"CALL %zu {}(hex:\", call_id); print_hex(eb, el); printf(\", %zu, %\" PRId64 \")\\n\", el, (int64_t)sv);\n\
+                                           {}\n\
+                                           call_id++; free(pb); }}\n",
+                                c_hex_array(bs),
+                                bs.len(),
+                                sig.name,
+                                emit_c_call_and_ret(sig, &format!("{pcast}pb, ({lty})el, sv"), "")
+                            ));
+                        }
+                    }
                 }
             }
             CSigPattern::SrcLenDstCap => {
@@ -1180,14 +1270,39 @@ static size_t mutate_buf(const EvoBuf *corpus, size_t ccount, uint8_t *out, int 
                                      g_new_edges = 0;\n\
                                      (void){}({src_cast}src, ({sl_ty})ml, {dst_cast}dst, ({dc_ty})cap);\n\
                                      free(src); free(dst);\n\
-                                     if (g_new_edges > 0 && ccount < MAX_CORPUS) {{\n\
-                                         corpus[ccount].len = ml; if (ml) memcpy(corpus[ccount].data, mut, ml); ccount++;\n\
+                                     if (g_new_edges > 0) {{\n\
+                                         if (ccount < MAX_CORPUS) {{ corpus[ccount].len = ml; if (ml) memcpy(corpus[ccount].data, mut, ml); ccount++; }}\n\
+                                         printf(\"EVO_SRC_DST {fn_idx} \"); print_hex(mut, ml); printf(\" %zu\\n\", cap);\n\
                                      }}\n\
                                      evo_id++; evo_n++;\n\
                                  }}\n\
                                  printf(\"COV {fn_idx} %u %u %zu %zu\\n\", g_edges_hit, g_total_edges, evo_n, ccount);\n",
                         sig.name, sig.name
                     ));
+                } else if let Some(evos) = replay_evo.get(&fn_idx) {
+                    s.push_str(&format!("        call_id = (size_t){fn_idx} * 10000u + 5000u;\n"));
+                    for ev in evos {
+                        if let EvoInput::SrcDstCap(bs, cap) = ev {
+                            s.push_str(&format!(
+                                "        {{ static const uint8_t eb[] = {}; size_t el = {}; size_t cap = {};\n\
+                                           uint8_t *src = alloc_exact_bytes(eb, el);\n\
+                                           uint8_t *dst = (uint8_t *)malloc(cap ? cap : 1);\n\
+                                           if (dst && cap) memset(dst, 0xAA, cap);\n\
+                                           printf(\"CALL %zu {}(hex:\", call_id); print_hex(eb, el); printf(\", %zu, dst, %zu)\\n\", el, cap);\n\
+                                           {}\n\
+                                           call_id++; free(src); free(dst); }}\n",
+                                c_hex_array(bs),
+                                bs.len(),
+                                cap,
+                                sig.name,
+                                emit_c_call_and_ret(
+                                    sig,
+                                    &format!("{src_cast}src, ({sl_ty})el, {dst_cast}dst, ({dc_ty})cap"),
+                                    ""
+                                )
+                            ));
+                        }
+                    }
                 }
             }
             CSigPattern::DstCapSrcLen => {

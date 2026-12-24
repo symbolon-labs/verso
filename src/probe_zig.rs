@@ -13,7 +13,7 @@ use crate::probe::{
     extract_stderr_diagnostic, parse_probe_stream, trim_tail, CoverageStats, ProbeFinding,
     ProbeProfileRun, ProbeReport,
 };
-use crate::sandbox::{run_command, verify_canary};
+use crate::sandbox::{run_command, run_workspace_sandboxed, verify_canary};
 use crate::sha256::hash_bytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -38,9 +38,10 @@ pub enum ZigType {
     F32,
     F64,
     Bool,
-    ByteSlice,   // []const u8
-    F32Slice,    // []const f32
-    F32MutSlice, // []f32
+    ByteSlice,    // []const u8
+    ByteMutSlice, // []u8
+    F32Slice,     // []const f32
+    F32MutSlice,  // []f32
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,9 +70,16 @@ pub struct ZigFuncSig {
     pub ret: ZigRetKind,
 }
 
+/// Strip Zig `//` comments and mask string/char/multiline-string (`\\`) literals with spaces
+/// so `{`/`}` inside literals never corrupt brace-depth tracking.
 fn strip_zig_line_comments(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     for line in src.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("\\\\") {
+            out.push('\n');
+            continue;
+        }
         let mut in_dq = false;
         let mut in_sq = false;
         let mut esc = false;
@@ -80,25 +88,33 @@ fn strip_zig_line_comments(src: &str) -> String {
         while i < b.len() {
             let ch = b[i] as char;
             if esc {
-                out.push(ch);
+                out.push(' ');
                 esc = false;
                 i += 1;
                 continue;
             }
             if ch == '\\' && (in_dq || in_sq) {
-                out.push(ch);
+                out.push(' ');
                 esc = true;
                 i += 1;
                 continue;
             }
             if ch == '"' && !in_sq {
                 in_dq = !in_dq;
-            } else if ch == '\'' && !in_dq {
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+            if ch == '\'' && !in_dq {
                 in_sq = !in_sq;
-            } else if !in_dq && !in_sq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+            if !in_dq && !in_sq && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
                 break;
             }
-            out.push(ch);
+            out.push(if in_dq || in_sq { ' ' } else { ch });
             i += 1;
         }
         out.push('\n');
@@ -123,6 +139,7 @@ fn parse_zig_param_type(raw: &str) -> Option<ZigType> {
         "f64" => Some(ZigType::F64),
         "bool" => Some(ZigType::Bool),
         "[]const u8" => Some(ZigType::ByteSlice),
+        "[]u8" => Some(ZigType::ByteMutSlice),
         "[]const f32" => Some(ZigType::F32Slice),
         "[]f32" => Some(ZigType::F32MutSlice),
         _ => None,
@@ -196,6 +213,7 @@ fn zig_type_str(ty: &ZigType) -> &'static str {
         ZigType::F64 => "f64",
         ZigType::Bool => "bool",
         ZigType::ByteSlice => "[]const u8",
+        ZigType::ByteMutSlice => "[]u8",
         ZigType::F32Slice => "[]const f32",
         ZigType::F32MutSlice => "[]f32",
     }
@@ -294,10 +312,10 @@ fn parse_zig_fn_header(header: &str, mod_idx: usize) -> Option<ZigFuncSig> {
     if params.is_empty() || params.len() > 6 {
         return None;
     }
-    // Supported patterns: all scalars, single []const u8, dual []const u8, single/dual f32 slices
+    // Supported patterns: all scalars, single []const u8 / []u8, dual []const u8, single/dual f32 slices
     let all_scalar = params.iter().all(|p| is_zig_scalar(&p.ty));
     let slice_ok = match params.as_slice() {
-        [a] if a.ty == ZigType::ByteSlice => true,
+        [a] if matches!(a.ty, ZigType::ByteSlice | ZigType::ByteMutSlice) => true,
         [a, b] if a.ty == ZigType::ByteSlice && b.ty == ZigType::ByteSlice => true,
         [a] if a.ty == ZigType::F32Slice || a.ty == ZigType::F32MutSlice => true,
         [a, b]
@@ -306,7 +324,12 @@ fn parse_zig_fn_header(header: &str, mod_idx: usize) -> Option<ZigFuncSig> {
         {
             true
         }
-        [a, b] if a.ty == ZigType::ByteSlice && is_zig_scalar(&b.ty) => true,
+        [a, b]
+            if matches!(a.ty, ZigType::ByteSlice | ZigType::ByteMutSlice)
+                && is_zig_scalar(&b.ty) =>
+        {
+            true
+        }
         _ => false,
     };
     if !all_scalar && !slice_ok {
@@ -542,12 +565,13 @@ fn synthesize_zig_driver(
     dict: &LiteralDict,
 ) -> String {
     let mut code = String::new();
-    code.push_str(
-        "// Auto-synthesized by verso v0.8.2 (zero-test Zig differential probe)\n\
+    code.push_str(&format!(
+        "// Auto-synthesized by verso v{} (zero-test Zig differential probe)\n\
          const std = @import(\"std\");\n\
          extern \"c\" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;\n\
          extern \"c\" fn getenv(name: [*:0]const u8) ?[*:0]const u8;\n\n",
-    );
+        env!("CARGO_PKG_VERSION")
+    ));
     for (idx, mf) in mod_files.iter().enumerate() {
         code.push_str(&format!("const mod_{idx} = @import(\"{mf}\");\n"));
     }
@@ -709,16 +733,62 @@ fn synthesize_zig_driver(
             }
         } else {
             match sig.params.as_slice() {
-                [a] if a.ty == ZigType::ByteSlice => {
+                [a] if matches!(a.ty, ZigType::ByteSlice | ZigType::ByteMutSlice) => {
+                    let is_mut = a.ty == ZigType::ByteMutSlice;
+                    if is_mut {
+                        code.push_str(&format!(
+                            "    for (BYTE_CORPUS, 0..) |bs, bi| {{\n\
+                             \x20       cid += 1;\n\
+                             \x20       var mbuf: [64]u8 = undefined;\n\
+                             \x20       const n = @min(bs.len, mbuf.len);\n\
+                             \x20       @memcpy(mbuf[0..n], bs[0..n]);\n\
+                             \x20       const arg_sl = mbuf[0..n];\n\
+                             \x20       var db: [256]u8 = undefined;\n\
+                             \x20       const ds = std.fmt.bufPrint(&db, \"{name}(slice#{{}},len={{}})\", .{{ bi, n }}) catch \"{name}(?)\";\n\
+                             \x20       emitCall(cid, ds);\n",
+                            name = sig.name
+                        ));
+                        code.push_str(&emit_zig_ret_print(&sig.ret, &format!("{target_fn}(arg_sl)")));
+                    } else {
+                        code.push_str(&format!(
+                            "    for (BYTE_CORPUS, 0..) |bs, bi| {{\n\
+                             \x20       cid += 1;\n\
+                             \x20       var db: [256]u8 = undefined;\n\
+                             \x20       const ds = std.fmt.bufPrint(&db, \"{name}(slice#{{}},len={{}})\", .{{ bi, bs.len }}) catch \"{name}(?)\";\n\
+                             \x20       emitCall(cid, ds);\n",
+                            name = sig.name
+                        ));
+                        code.push_str(&emit_zig_ret_print(&sig.ret, &format!("{target_fn}(bs)")));
+                    }
+                    code.push_str("    }\n");
+                    // Deterministic PRNG byte-slice mutation pass (128 extra inputs)
                     code.push_str(&format!(
-                        "    for (BYTE_CORPUS, 0..) |bs, bi| {{\n\
-                         \x20       cid += 1;\n\
+                        "    var rng: u64 = 0x9e3779b97f4a7c15 ^ @as(u64, {fn_idx} + 1);\n\
+                         \x20   var iter: usize = 0;\n\
+                         \x20   while (iter < 128) : (iter += 1) {{\n\
+                         \x20       cid = {base_cid} + 5000 + iter;\n\
+                         \x20       const base = BYTE_CORPUS[@as(usize, @truncate(xorshift64(&rng))) % BYTE_CORPUS.len];\n\
+                         \x20       var mut_b: [64]u8 = undefined;\n\
+                         \x20       var ml: usize = @min(base.len, 64);\n\
+                         \x20       if (ml > 0) @memcpy(mut_b[0..ml], base[0..ml]);\n\
+                         \x20       const op = xorshift64(&rng) % 4;\n\
+                         \x20       if (op == 0 and ml > 0) {{\n\
+                         \x20           mut_b[@as(usize, @truncate(xorshift64(&rng))) % ml] ^= @as(u8, 1) << @as(u3, @truncate(xorshift64(&rng)));\n\
+                         \x20       }} else if (op == 1 and ml < 64) {{\n\
+                         \x20           mut_b[ml] = @as(u8, @truncate(xorshift64(&rng)));\n\
+                         \x20           ml += 1;\n\
+                         \x20       }} else if (op == 2 and ml > 0) {{\n\
+                         \x20           ml -= 1;\n\
+                         \x20       }} else if (ml > 0) {{\n\
+                         \x20           mut_b[@as(usize, @truncate(xorshift64(&rng))) % ml] = @as(u8, @truncate(xorshift64(&rng)));\n\
+                         \x20       }}\n\
+                         \x20       const msl = mut_b[0..ml];\n\
                          \x20       var db: [256]u8 = undefined;\n\
-                         \x20       const ds = std.fmt.bufPrint(&db, \"{name}(slice#{{}},len={{}})\", .{{ bi, bs.len }}) catch \"{name}(?)\";\n\
+                         \x20       const ds = std.fmt.bufPrint(&db, \"{name}(mut#{{}},len={{}})\", .{{ iter, ml }}) catch \"{name}(?)\";\n\
                          \x20       emitCall(cid, ds);\n",
                         name = sig.name
                     ));
-                    code.push_str(&emit_zig_ret_print(&sig.ret, &format!("{target_fn}(bs)")));
+                    code.push_str(&emit_zig_ret_print(&sig.ret, &format!("{target_fn}(msl)")));
                     code.push_str("    }\n");
                 }
                 [a, b] if a.ty == ZigType::ByteSlice && b.ty == ZigType::ByteSlice => {
@@ -737,23 +807,49 @@ fn synthesize_zig_driver(
                     }
                     code.push_str("        }\n    }\n");
                 }
-                [a, b] if a.ty == ZigType::ByteSlice && is_zig_scalar(&b.ty) => {
+                [a, b]
+                    if matches!(a.ty, ZigType::ByteSlice | ZigType::ByteMutSlice)
+                        && is_zig_scalar(&b.ty) =>
+                {
+                    let is_mut = a.ty == ZigType::ByteMutSlice;
                     let mut sg = zig_boundary_values(&b.ty, dict);
                     sg.truncate(8);
                     let tn = zig_type_str(&b.ty);
                     code.push_str(&format!("    const sg = [_]{tn}{{ {} }};\n", sg.join(", ")));
-                    code.push_str(&format!(
-                        "    for (BYTE_CORPUS, 0..) |bs, bi| {{\n\
-                         \x20       for (sg) |sv| {{\n\
-                         \x20           cid += 1;\n\
-                         \x20           var db: [256]u8 = undefined;\n\
-                         \x20           const ds = std.fmt.bufPrint(&db, \"{name}(s#{{}},{{}})\", .{{ bi, sv }}) catch \"{name}(?)\";\n\
-                         \x20           emitCall(cid, ds);\n",
-                        name = sig.name
-                    ));
-                    for line in emit_zig_ret_print(&sig.ret, &format!("{target_fn}(bs, sv)")).lines()
-                    {
-                        code.push_str(&format!("            {}\n", line.trim_start()));
+                    if is_mut {
+                        code.push_str(&format!(
+                            "    for (BYTE_CORPUS, 0..) |bs, bi| {{\n\
+                             \x20       for (sg) |sv| {{\n\
+                             \x20           cid += 1;\n\
+                             \x20           var mbuf: [64]u8 = undefined;\n\
+                             \x20           const n = @min(bs.len, mbuf.len);\n\
+                             \x20           @memcpy(mbuf[0..n], bs[0..n]);\n\
+                             \x20           const arg_sl = mbuf[0..n];\n\
+                             \x20           var db: [256]u8 = undefined;\n\
+                             \x20           const ds = std.fmt.bufPrint(&db, \"{name}(s#{{}},{{}})\", .{{ bi, sv }}) catch \"{name}(?)\";\n\
+                             \x20           emitCall(cid, ds);\n",
+                            name = sig.name
+                        ));
+                        for line in
+                            emit_zig_ret_print(&sig.ret, &format!("{target_fn}(arg_sl, sv)")).lines()
+                        {
+                            code.push_str(&format!("            {}\n", line.trim_start()));
+                        }
+                    } else {
+                        code.push_str(&format!(
+                            "    for (BYTE_CORPUS, 0..) |bs, bi| {{\n\
+                             \x20       for (sg) |sv| {{\n\
+                             \x20           cid += 1;\n\
+                             \x20           var db: [256]u8 = undefined;\n\
+                             \x20           const ds = std.fmt.bufPrint(&db, \"{name}(s#{{}},{{}})\", .{{ bi, sv }}) catch \"{name}(?)\";\n\
+                             \x20           emitCall(cid, ds);\n",
+                            name = sig.name
+                        ));
+                        for line in
+                            emit_zig_ret_print(&sig.ret, &format!("{target_fn}(bs, sv)")).lines()
+                        {
+                            code.push_str(&format!("            {}\n", line.trim_start()));
+                        }
                     }
                     code.push_str("        }\n    }\n");
                 }
@@ -882,8 +978,6 @@ pub fn run_zig_probe(
         "verso-probe-zig-{}-{nonce}-{seq}",
         std::process::id()
     ));
-    let shared_cache = std::env::temp_dir().join("verso-zig-cache");
-    let _ = fs::create_dir_all(&shared_cache);
     fs::create_dir_all(&td).map_err(|e| e.to_string())?;
 
     let res = (|| -> Result<ProbeReport, String> {
@@ -925,14 +1019,12 @@ pub fn run_zig_probe(
             ("zig_ReleaseFast", "-OReleaseFast"),
         ];
 
-        // Compile & execute ReleaseSafe and ReleaseFast in parallel using -fsingle-threaded -fstrip
-        // (avoids 6+ seconds of LLVM optimization on Zig's DWARF stack-trace printer while keeping
-        // 100% of runtime safety checks and panic diagnostics intact).
+        // Compile & execute ReleaseSafe and ReleaseFast in parallel inside the OS workspace sandbox
+        // with isolated per-profile cache dirs (blocks comptime `@embedFile` host reads and eliminates
+        // shared `/tmp` cache races).
         let td_ref = &td;
         let drv_ref = &drv_path;
         let sigs_ref = &sigs;
-        let cache_str = shared_cache.to_string_lossy().into_owned();
-        let cache_ref = &cache_str;
 
         type ZigProfOut = (
             ProbeProfileRun,
@@ -947,6 +1039,10 @@ pub fn run_zig_probe(
                         let mut local_findings = Vec::new();
                         let mut local_traps: BTreeMap<String, (String, String)> = BTreeMap::new();
                         let bin_path = td_ref.join(format!("probe_{pname}"));
+                        let prof_cache = td_ref.join(format!("cache_{pname}"));
+                        let prof_tmp = td_ref.join(format!("tmp_{pname}"));
+                        let _ = fs::create_dir_all(&prof_cache);
+                        let _ = fs::create_dir_all(&prof_tmp);
                         let bcmd = vec![
                             "zig".into(),
                             "build-exe".into(),
@@ -955,11 +1051,29 @@ pub fn run_zig_probe(
                             "-fstrip".into(),
                             "-lc".into(),
                             "--cache-dir".into(),
-                            cache_ref.clone(),
+                            prof_cache.to_string_lossy().into_owned(),
                             drv_ref.to_string_lossy().into_owned(),
                             format!("-femit-bin={}", bin_path.display()),
                         ];
-                        let bres = run_command(&bcmd, td_ref, &BTreeMap::new(), false, &[], 45)?;
+                        let mut build_env = BTreeMap::new();
+                        build_env.insert(
+                            "ZIG_GLOBAL_CACHE_DIR".into(),
+                            prof_cache.to_string_lossy().into_owned(),
+                        );
+                        build_env.insert(
+                            "ZIG_LOCAL_CACHE_DIR".into(),
+                            prof_cache.to_string_lossy().into_owned(),
+                        );
+                        let bres = run_workspace_sandboxed(
+                            &bcmd,
+                            td_ref,
+                            &[td_ref.to_path_buf(), prof_cache, prof_tmp],
+                            &[],
+                            &[],
+                            &build_env,
+                            false,
+                            45,
+                        )?;
                         if bres.exit_code != 0 {
                             let err = trim_tail(&bres.stderr, 400);
                             local_findings.push(ProbeFinding {
@@ -1167,4 +1281,33 @@ pub fn run_zig_probe(
 
     let _ = fs::remove_dir_all(&td);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zig_parser_handles_string_braces_and_mut_byte_slices() {
+        let src = r#"
+pub fn has_brace(s: []const u8) bool {
+    const lit = "{";
+    const ch = '{';
+    const multi =
+        \\ { unbalanced multiline
+    ;
+    _ = lit; _ = ch; _ = multi;
+    return s.len > 0;
+}
+
+pub fn zero_in_place(buf: []u8) usize {
+    for (buf) |*b| b.* = 0;
+    return buf.len;
+}
+"#;
+        let sigs = parse_zig_functions(src, 0);
+        let names: Vec<&str> = sigs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["has_brace", "zero_in_place"]);
+        assert_eq!(sigs[1].params[0].ty, ZigType::ByteMutSlice);
+    }
 }

@@ -2,9 +2,16 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const HOOK_SENTINEL: &str = "# VERSO-MANAGED-PRE-COMMIT-HOOK";
+static GIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
 
 fn ensure_git_repo(repo: &Path) -> Result<(), String> {
     let out = Command::new("git")
@@ -18,43 +25,62 @@ fn ensure_git_repo(repo: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Extract the immutable `HEAD` tree into `dst` using `git archive HEAD | tar -x`.
+/// Extract the exact immutable `HEAD` tree into `dst` using a temporary git index
+/// (`git read-tree HEAD` + `git checkout-index`), avoiding `git archive` `.gitattributes`
+/// `export-ignore` omissions and removing the external `tar` dependency.
 pub fn extract_head_tree(repo: &Path, dst: &Path) -> Result<(), String> {
     ensure_git_repo(repo)?;
     fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
 
-    let mut arch = Command::new("git")
-        .args(["archive", "--format=tar", "HEAD"])
-        .current_dir(repo)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("git archive HEAD failed: {e}"))?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = GIT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_idx = std::env::temp_dir().join(format!(
+        "verso-git-idx-{}-{nonce}-{seq}",
+        std::process::id()
+    ));
 
-    let arch_stdout = arch.stdout.take().ok_or("missing git archive stdout")?;
-    let tar_out = Command::new("tar")
-        .args(["-x", "-C"])
-        .arg(dst)
-        .stdin(Stdio::from(arch_stdout))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("tar extract failed: {e}"))?;
+    let res = (|| -> Result<(), String> {
+        let rt = Command::new("git")
+            .args(["read-tree", "HEAD"])
+            .current_dir(repo)
+            .env("GIT_INDEX_FILE", &tmp_idx)
+            .output()
+            .map_err(|e| format!("git read-tree HEAD failed: {e}"))?;
+        if !rt.status.success() {
+            return Err(format!(
+                "git read-tree HEAD failed (does repository have at least one commit?): {}",
+                String::from_utf8_lossy(&rt.stderr).trim()
+            ));
+        }
+        let mut prefix = dst.to_string_lossy().into_owned();
+        if !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        let co = Command::new("git")
+            .args([
+                "checkout-index",
+                "--all",
+                "--force",
+                &format!("--prefix={prefix}"),
+            ])
+            .current_dir(repo)
+            .env("GIT_INDEX_FILE", &tmp_idx)
+            .output()
+            .map_err(|e| format!("git checkout-index HEAD failed: {e}"))?;
+        if !co.status.success() {
+            return Err(format!(
+                "git checkout-index HEAD failed: {}",
+                String::from_utf8_lossy(&co.stderr).trim()
+            ));
+        }
+        Ok(())
+    })();
 
-    let arch_status = arch.wait_with_output().map_err(|e| format!("git wait: {e}"))?;
-    if !arch_status.status.success() {
-        return Err(format!(
-            "git archive HEAD failed (does repository have at least one commit?): {}",
-            String::from_utf8_lossy(&arch_status.stderr).trim()
-        ));
-    }
-    if !tar_out.status.success() {
-        return Err(format!(
-            "tar extract failed: {}",
-            String::from_utf8_lossy(&tar_out.stderr).trim()
-        ));
-    }
-    Ok(())
+    let _ = fs::remove_file(&tmp_idx);
+    res
 }
 
 /// Extract the exact git staged index snapshot into `dst` (handles staged adds, edits, and deletes).
@@ -114,14 +140,15 @@ pub fn install_pre_commit_hook(
         }
     }
 
-    let bin_str = verso_bin.to_string_lossy();
+    let bin_q = sh_single_quote(&verso_bin.to_string_lossy());
+    let manifest_q = sh_single_quote(manifest_rel);
     let script = format!(
         "#!/bin/sh\n\
          {HOOK_SENTINEL}\n\
          set -eu\n\
-         VERSO_BIN=\"{bin_str}\"\n\
+         VERSO_BIN={bin_q}\n\
          if [ ! -x \"$VERSO_BIN\" ]; then VERSO_BIN=\"verso\"; fi\n\
-         exec \"$VERSO_BIN\" check --repo . --manifest \"{manifest_rel}\" --staged\n"
+         exec \"$VERSO_BIN\" check --repo . --manifest {manifest_q} --staged\n"
     );
     fs::write(&hook_path, script)
         .map_err(|e| format!("failed to write hook {}: {e}", hook_path.display()))?;

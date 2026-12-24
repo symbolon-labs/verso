@@ -1,7 +1,7 @@
 # Verso — Host-Owned Verification & Zero-Test Differential Probing for Coding Agents
 
-**Project:** Verso (`v0.8.2`) — Symbolon Labs ([github.com/symbolon-labs/verso](https://github.com/symbolon-labs/verso))  
-**Artifact:** Single zero-dependency Rust binary (`std`-only, `~1.6 MB` macOS arm64 / static Linux `x86_64` & `aarch64` musl via `zig cc`, 0 clippy warnings, 32/32 unit + integration + adversarial self-tests, reusable GitHub Action)  
+**Project:** Verso (`v0.8.3`) — Symbolon Labs ([github.com/symbolon-labs/verso](https://github.com/symbolon-labs/verso))  
+**Artifact:** Single zero-dependency Rust binary (`std`-only, `~1.6 MB` macOS arm64 / static Linux `x86_64` & `aarch64` musl via `zig cc`, 0 clippy warnings, 43/43 unit + integration + adversarial self-tests, SHA-256-verified reusable GitHub Action)  
 **Problem:** Coding-agent patches routinely pass `-Werror` and visible smoke tests while introducing compiler-elided undefined behavior (`-O0` vs `-O2` divergence), edge-case crashes, or unauthorized file edits. Asking another LLM to review or write expected outputs fails empirically.
 
 ---
@@ -17,7 +17,7 @@ Across 25 controlled studies on C11 and Rust coding-agent workflows (`Qwen2.5-Co
 
 ---
 
-## What `verso v0.8.2` Actually Ships
+## What `verso v0.8.3` Actually Ships
 
 `verso` is not a CI wrapper or prompt harness. It separates patch proposal from repository authority and confines untrusted agents, build steps, and probe/test binaries inside OS-enforced deny-default sandboxes:
 
@@ -30,9 +30,9 @@ Across 25 controlled studies on C11 and Rust coding-agent workflows (`Qwen2.5-Co
    - Compiles and verifies every C/C++ finding inside Seatbelt (with either `clang` or `zig cc`). When a bug depends on prior static/global state (single-call repro exits `0`), `verso` recovers the last `<= 256` calls from the async-signal-safe crash ring buffer and runs delta-minimization (`ddmin`) to shrink hundreds of fuzzing calls down to a verified, compiling minimal multi-call `repro.c`.
 3. **Parallel Behavioral Regression Diff (`verso bdiff`), GitHub Action & Static Linux Cross-Builds**
    - Runs base and candidate probes in parallel across C, C++, Rust, Python, and Zig, reporting concrete `input : base_out -> candidate_out` shifts plus `NEW_FAULT` / `FIXED_FAULT` deltas.
-   - Ships a reusable composite GitHub Action (`symbolon-labs/verso@v0.8.2`) uploading SARIF 2.1.0 to GitHub Code Scanning, plus stripped static Linux `x86_64` and `aarch64` musl binaries cross-compiled from macOS via `zig cc`.
-4. **Allowlist OS Agent Cage, Build-Time Sandbox, Fail-Closed Probing, Transactional Apply & HMAC Receipts (`v0.8.2`)**
-   - `verso run --probe --apply -- <agent-cmd>` confines the coding agent inside macOS Seatbelt `(deny default)` or a Linux `bwrap` strict allowlist mount namespace (never `--ro-bind / /`; `$HOME`, host `/tmp`, sibling repos, `/etc/passwd`, and inherited host env secrets are excluded in both no-net and `--agent-net` modes, with explicit `--agent-read <dir>` and `--agent-env <VAR>` opt-ins), supports probe-only empty `"profiles": []` manifests, probes **all** modified languages fail-closed (`PASS`/`FAULT`/`ERROR`/`UNSUPPORTED`, `--probe-strict`), sandboxes compile-time `cargo test --no-run` / `build_cmd` execution against malicious `build.rs` and proc-macros, and commits multi-file patches via a 3-phase rollback journal.
+   - Ships a reusable SHA-256-verified composite GitHub Action (`symbolon-labs/verso@v0.8.3`) uploading SARIF 2.1.0 (with full rule metadata) to GitHub Code Scanning, plus stripped static Linux `x86_64` and `aarch64` musl binaries cross-compiled from macOS via `zig cc`.
+4. **Allowlist OS Agent Cage, Compile-Time Sandbox, Fail-Closed Probing, Transactional Apply & HMAC Receipts (`v0.8.3`)**
+   - `verso run --probe --apply -- <agent-cmd>` confines the coding agent inside macOS Seatbelt `(deny default)` or a Linux `bwrap --unshare-all` strict allowlist mount + PID/IPC/UTS namespace (`$HOME`, host `/tmp`, sibling repos, `/etc/passwd`, `/Library/Keychains`, `~/.cargo/credentials.toml`, `/proc/*/environ`, and inherited host env secrets are excluded in both no-net and `--agent-net` modes, with explicit `--agent-read <dir>` and `--agent-env <VAR>` opt-ins), enforces scope before probing, supports probe-only empty `"profiles": []` manifests, probes **all** modified languages (including C/C++ headers) fail-closed (`PASS`/`FAULT`/`ERROR`/`UNSUPPORTED`, `--probe-strict`), sandboxes compile-time `cargo test --no-run` / `build_cmd` / `clang` / `zig` / `patch` execution against malicious `build.rs`, `#include`, and `@embedFile` reads, and commits multi-file patches via a TOCTOU-checked 3-phase rollback journal preserving `+x` modes.
    - Exports **SARIF 2.1.0** (`--sarif`), standalone offline **HTML** audit reports (`--html`), serves a locked 6-tool **JSON-RPC 2.0 MCP** server (`verso mcp`), installs pre-commit hooks (`verso hook`), and authenticates receipts with zero-dependency **RFC 2104 HMAC-SHA256** (`--sign-key` / `VERSO_SIGN_KEY`, verified in constant time via `verso verify-receipt`, with unsigned receipts explicitly labeled `unauthenticated-sha256`).
 
 ---

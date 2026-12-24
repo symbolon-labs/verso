@@ -7,13 +7,53 @@ use super::{
 };
 use crate::literals::mine_c_files;
 use crate::repro::synthesize_and_minimize_reproducer;
-use crate::sandbox::{run_command, verify_canary};
+use crate::sandbox::{run_command, run_workspace_sandboxed, verify_canary};
 use crate::sha256::hash_bytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) fn collect_c_read_dirs(c_files: &[PathBuf], include_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for cf in c_files {
+        if let Some(p) = cf.parent() {
+            if p.is_dir() {
+                dirs.push(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+            }
+        }
+    }
+    for inc in include_dirs {
+        if inc.is_dir() {
+            dirs.push(fs::canonicalize(inc).unwrap_or_else(|_| inc.clone()));
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+pub(crate) fn compile_c_sandboxed(
+    cmd: &[String],
+    td: &Path,
+    tag: &str,
+    extra_read_dirs: &[PathBuf],
+    timeout_secs: u64,
+) -> Result<crate::sandbox::ExecResult, String> {
+    let cc_tmp = td.join(format!("cc-tmp-{tag}"));
+    let _ = fs::create_dir_all(&cc_tmp);
+    run_workspace_sandboxed(
+        cmd,
+        td,
+        &[td.to_path_buf(), cc_tmp],
+        extra_read_dirs,
+        &[],
+        &BTreeMap::new(),
+        false,
+        timeout_secs,
+    )
+}
 
 fn decode_hex_str(h: &str) -> Option<Vec<u8>> {
     let trimmed = h.trim();
@@ -124,20 +164,40 @@ fn parse_last_call_to_evo(sig: &CFuncSig, last_call: &str) -> Option<EvoInput> {
     let open = last_call.find('(')?;
     let close = last_call.rfind(')')?;
     let inner = &last_call[open + 1..close];
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
     match classify_c_sig(sig)? {
         CSigPattern::SingleCStr | CSigPattern::MutCStr => {
             let hex = inner.trim().strip_prefix("hex:")?;
             Some(EvoInput::Str(decode_hex_str(hex)?))
         }
+        CSigPattern::DualCStr => {
+            let ha = parts.first()?.strip_prefix("hex:")?;
+            let hb = parts.get(1)?.strip_prefix("hex:")?;
+            Some(EvoInput::DualStr(decode_hex_str(ha)?, decode_hex_str(hb)?))
+        }
+        CSigPattern::DualBufTwoLens => {
+            let ha = parts.first()?.strip_prefix("hex:")?;
+            let hb = parts.get(2)?.strip_prefix("hex:")?;
+            Some(EvoInput::DualBuf(decode_hex_str(ha)?, decode_hex_str(hb)?))
+        }
+        CSigPattern::BufLenScalar => {
+            let ha = parts.first()?.strip_prefix("hex:")?;
+            let sv = parts.get(2)?.parse::<i64>().ok()?;
+            Some(EvoInput::BufScalar(decode_hex_str(ha)?, sv))
+        }
+        CSigPattern::SrcLenDstCap => {
+            let ha = parts.first()?.strip_prefix("hex:")?;
+            let cap = parts.get(3)?.parse::<usize>().ok()?;
+            Some(EvoInput::SrcDstCap(decode_hex_str(ha)?, cap))
+        }
         CSigPattern::SingleBufLen | CSigPattern::MutBufLen => {
-            let first = inner.split(',').next()?.trim();
-            let hex = first.strip_prefix("hex:")?;
+            let hex = parts.first()?.strip_prefix("hex:")?;
             Some(EvoInput::Buf(decode_hex_str(hex)?))
         }
         CSigPattern::PureScalar => {
-            let vals: Vec<i64> = inner
-                .split(',')
-                .filter_map(|p| p.trim().parse::<i64>().ok())
+            let vals: Vec<i64> = parts
+                .iter()
+                .filter_map(|p| p.parse::<i64>().ok())
                 .collect();
             if vals.len() == sig.params.len() {
                 Some(EvoInput::Scalars(vals))
@@ -182,6 +242,51 @@ pub(crate) fn parse_probe_stream(stdout: &[u8]) -> ParsedStream {
             if let Some((idx_s, hex_s)) = rest.split_once(' ') {
                 if let (Ok(idx), Some(bytes)) = (idx_s.parse::<usize>(), decode_hex_str(hex_s)) {
                     evos.entry(idx).or_default().push(EvoInput::Buf(bytes));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("EVO_STR2 ") {
+            let mut parts = rest.split(' ');
+            if let (Some(idx_s), Some(ha), Some(hb)) = (parts.next(), parts.next(), parts.next()) {
+                if let (Ok(idx), Some(ba), Some(bb)) =
+                    (idx_s.parse::<usize>(), decode_hex_str(ha), decode_hex_str(hb))
+                {
+                    evos.entry(idx).or_default().push(EvoInput::DualStr(ba, bb));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("EVO_BUF2 ") {
+            let mut parts = rest.split(' ');
+            if let (Some(idx_s), Some(ha), Some(hb)) = (parts.next(), parts.next(), parts.next()) {
+                if let (Ok(idx), Some(ba), Some(bb)) =
+                    (idx_s.parse::<usize>(), decode_hex_str(ha), decode_hex_str(hb))
+                {
+                    evos.entry(idx).or_default().push(EvoInput::DualBuf(ba, bb));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("EVO_BUF_SC ") {
+            let mut parts = rest.split(' ');
+            if let (Some(idx_s), Some(ha), Some(sv_s)) = (parts.next(), parts.next(), parts.next())
+            {
+                if let (Ok(idx), Some(ba), Ok(sv)) =
+                    (idx_s.parse::<usize>(), decode_hex_str(ha), sv_s.parse::<i64>())
+                {
+                    evos.entry(idx)
+                        .or_default()
+                        .push(EvoInput::BufScalar(ba, sv));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("EVO_SRC_DST ") {
+            let mut parts = rest.split(' ');
+            if let (Some(idx_s), Some(ha), Some(cap_s)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                if let (Ok(idx), Some(ba), Ok(cap)) = (
+                    idx_s.parse::<usize>(),
+                    decode_hex_str(ha),
+                    cap_s.parse::<usize>(),
+                ) {
+                    evos.entry(idx)
+                        .or_default()
+                        .push(EvoInput::SrcDstCap(ba, cap));
                 }
             }
         } else if let Some(rest) = line.strip_prefix("EVO_STR ") {
@@ -359,6 +464,11 @@ pub fn run_c_probe_with_backend(
         "ASAN_OPTIONS".into(),
         "detect_leaks=0:abort_on_error=1:halt_on_error=1:allocator_may_return_null=1".into(),
     );
+    run_env.insert(
+        "UBSAN_OPTIONS".into(),
+        "print_stacktrace=1:halt_on_error=1:abort_on_error=1".into(),
+    );
+    let cc_read_dirs = collect_c_read_dirs(c_files, include_dirs);
 
     let is_cpp = c_files.iter().any(|p| {
         matches!(
@@ -414,7 +524,7 @@ pub fn run_c_probe_with_backend(
             bcmd.push(cf.to_string_lossy().into_owned());
             bcmd.push("-o".into());
             bcmd.push(obj.to_string_lossy().into_owned());
-            let bres = run_command(&bcmd, &td, &BTreeMap::new(), false, &[], 30)?;
+            let bres = compile_c_sandboxed(&bcmd, &td, &format!("cov_{i}"), &cc_read_dirs, 30)?;
             cov_build_ms += bres.duration_ms;
             if bres.exit_code != 0 {
                 cov_build_ok = false;
@@ -442,7 +552,7 @@ pub fn run_c_probe_with_backend(
             lcmd.push("-lm".into());
             lcmd.push("-o".into());
             lcmd.push(cov_bin.to_string_lossy().into_owned());
-            let lres = run_command(&lcmd, &td, &BTreeMap::new(), false, &[], 30)?;
+            let lres = compile_c_sandboxed(&lcmd, &td, "cov_link", &cc_read_dirs, 30)?;
             cov_build_ms += lres.duration_ms;
             if lres.exit_code != 0 {
                 cov_build_ok = false;
@@ -572,6 +682,7 @@ pub fn run_c_probe_with_backend(
         let td_ref = &td;
         let diff_driver_ref = &diff_driver_path;
         let sigs_ref = &sigs;
+        let cc_read_ref = &cc_read_dirs;
         let stage_b_results: Vec<Result<(ProbeProfileRun, Vec<ProbeFinding>), String>> =
             std::thread::scope(|s| {
                 let handles: Vec<_> = opt_profiles
@@ -595,7 +706,7 @@ pub fn run_c_probe_with_backend(
                             bcmd.push("-o".into());
                             bcmd.push(bin_path.to_string_lossy().into_owned());
 
-                            let bres = run_command(&bcmd, td_ref, &BTreeMap::new(), false, &[], 30)?;
+                            let bres = compile_c_sandboxed(&bcmd, td_ref, &pname, cc_read_ref, 30)?;
                             if bres.exit_code != 0 {
                                 let err = trim_tail(&bres.stderr, 400);
                                 local_findings.push(ProbeFinding {
@@ -697,8 +808,26 @@ pub fn run_c_probe_with_backend(
         runs.push(ubsan_run);
 
         // Differential comparison across -O0 vs -O2 / -O3 / zig_O2 (covering both grid & evolved paths!)
+        // Plus floating-point non-finite (NaN/Inf) output detection on finite inputs.
         let mut reported_div_funcs = BTreeSet::new();
+        let mut reported_nan_funcs = BTreeSet::new();
         if let Some(o0) = runs.iter().find(|r| r.name == o0_name) {
+            for (inp, v0) in o0.results.values() {
+                if matches!(v0.as_str(), "NAN" | "INF" | "-INF")
+                    && !inp.contains("NAN")
+                    && !inp.contains("INF")
+                {
+                    let fname = inp.split('(').next().unwrap_or("<fn>").to_string();
+                    if reported_nan_funcs.insert(fname.clone()) {
+                        findings.push(ProbeFinding {
+                            function: fname,
+                            kind: "NON_FINITE_OUTPUT".into(),
+                            input: inp.clone(),
+                            detail: format!("{o0_name} produced {v0} on finite input"),
+                        });
+                    }
+                }
+            }
             for other in runs
                 .iter()
                 .filter(|r| r.name != o0_name && r.name != ubsan_name)

@@ -5,7 +5,9 @@
 //! runs automated delta-minimization (`ddmin`) over the Stage A `CALL` trace inside the OS
 //! deny-default sandbox to shrink hundreds of calls down to the minimal triggering sequence.
 
-use crate::probe::{c_type_str, CFuncSig, CType, ProbeFinding};
+use crate::probe::{
+    c_type_str, collect_c_read_dirs, compile_c_sandboxed, CFuncSig, CType, ProbeFinding,
+};
 use crate::sandbox::run_command;
 use std::collections::BTreeMap;
 use std::fs;
@@ -86,6 +88,36 @@ fn emit_single_call_block(sig: &CFuncSig, call_str: &str) -> Option<String> {
     let is_dual_cstr = (sig.params.len() == 2 || sig.params.len() == 3)
         && sig.params[0].ty == CType::ConstCharPtr
         && sig.params[1].ty == CType::ConstCharPtr;
+    let is_dual_buf_two_lens = sig.params.len() == 4
+        && matches!(
+            sig.params[0].ty,
+            CType::ConstU8Ptr | CType::ConstCharPtr | CType::ConstVoidPtr
+        )
+        && matches!(
+            sig.params[1].ty,
+            CType::SizeT | CType::Int | CType::I64 | CType::U32 | CType::UInt
+        )
+        && matches!(
+            sig.params[2].ty,
+            CType::ConstU8Ptr | CType::ConstCharPtr | CType::ConstVoidPtr
+        )
+        && matches!(
+            sig.params[3].ty,
+            CType::SizeT | CType::Int | CType::I64 | CType::U32 | CType::UInt
+        );
+    let is_dst_cap_src_len = (sig.params.len() == 3 || sig.params.len() == 4)
+        && matches!(
+            sig.params[0].ty,
+            CType::U8MutPtr | CType::CharMutPtr | CType::VoidMutPtr
+        )
+        && matches!(
+            sig.params[1].ty,
+            CType::SizeT | CType::Int | CType::I64 | CType::U32 | CType::UInt
+        )
+        && matches!(
+            sig.params[2].ty,
+            CType::ConstU8Ptr | CType::ConstCharPtr | CType::ConstVoidPtr
+        );
     let is_src_dst_cap = sig.params.len() == 4
         && matches!(
             sig.params[0].ty,
@@ -183,21 +215,32 @@ fn emit_single_call_block(sig: &CFuncSig, call_str: &str) -> Option<String> {
         }
     } else if is_dual_cstr {
         let parts: Vec<&str> = raw_args.split(',').map(str::trim).collect();
-        let (ba, _) = named_buf_bytes(parts.first()?)?;
-        let (bb, _) = named_buf_bytes(parts.get(1)?)?;
-        out.push_str(&format!(
-            "        static const uint8_t ra[] = {{{}}};\n\
-                     \x20       static const uint8_t rb[] = {{{}}};\n\
-                     \x20       size_t na = {}, nb = {};\n\
-                     \x20       char *a = (char *)malloc(na + 1);\n\
-                     \x20       char *b = (char *)malloc(nb + 1);\n\
-                     \x20       if (na) memcpy(a, ra, na); a[na] = '\\0';\n\
-                     \x20       if (nb) memcpy(b, rb, nb); b[nb] = '\\0';\n",
-            c_byte_init(&ba),
-            c_byte_init(&bb),
-            ba.len(),
-            bb.len()
-        ));
+        let (ba, a_null) = named_buf_bytes(parts.first()?)?;
+        let (bb, b_null) = named_buf_bytes(parts.get(1)?)?;
+        if a_null {
+            out.push_str("        char *a = NULL;\n");
+        } else {
+            out.push_str(&format!(
+                "        static const uint8_t ra[] = {{{}}};\n\
+                 \x20       size_t na = {};\n\
+                 \x20       char *a = (char *)malloc(na + 1);\n\
+                 \x20       if (na) memcpy(a, ra, na); a[na] = '\\0';\n",
+                c_byte_init(&ba),
+                ba.len()
+            ));
+        }
+        if b_null {
+            out.push_str("        char *b = NULL;\n");
+        } else {
+            out.push_str(&format!(
+                "        static const uint8_t rb[] = {{{}}};\n\
+                 \x20       size_t nb = {};\n\
+                 \x20       char *b = (char *)malloc(nb + 1);\n\
+                 \x20       if (nb) memcpy(b, rb, nb); b[nb] = '\\0';\n",
+                c_byte_init(&bb),
+                bb.len()
+            ));
+        }
         if sig.params.len() == 3 {
             out.push_str(&format!(
                 "        int outv = 0;\n        (void){}(a, b, &outv);\n",
@@ -207,6 +250,97 @@ fn emit_single_call_block(sig: &CFuncSig, call_str: &str) -> Option<String> {
             out.push_str(&format!("        (void){}(a, b);\n", sig.name));
         }
         out.push_str("        free(a); free(b);\n");
+    } else if is_dual_buf_two_lens {
+        let parts: Vec<&str> = raw_args.split(',').map(str::trim).collect();
+        let (ba, a_null) = named_buf_bytes(parts.first()?)?;
+        let la: usize = parts.get(1).and_then(|x| x.parse().ok()).unwrap_or(ba.len());
+        let (bb, b_null) = named_buf_bytes(parts.get(2)?)?;
+        let lb: usize = parts.get(3).and_then(|x| x.parse().ok()).unwrap_or(bb.len());
+        let ca = if sig.params[0].ty == CType::ConstCharPtr { "(const char *)" } else { "" };
+        let cb = if sig.params[2].ty == CType::ConstCharPtr { "(const char *)" } else { "" };
+        let la_ty = c_type_str(&sig.params[1].ty);
+        let lb_ty = c_type_str(&sig.params[3].ty);
+        if a_null {
+            out.push_str("        uint8_t *pa = NULL;\n");
+        } else {
+            out.push_str(&format!(
+                "        static const uint8_t ra[] = {{{}}};\n\
+                 \x20       uint8_t *pa = (uint8_t *)malloc({n});\n\
+                 \x20       if ({k}) memcpy(pa, ra, {k});\n",
+                c_byte_init(&ba),
+                n = ba.len().max(1),
+                k = ba.len()
+            ));
+        }
+        if b_null {
+            out.push_str("        uint8_t *pb = NULL;\n");
+        } else {
+            out.push_str(&format!(
+                "        static const uint8_t rb[] = {{{}}};\n\
+                 \x20       uint8_t *pb = (uint8_t *)malloc({n});\n\
+                 \x20       if ({k}) memcpy(pb, rb, {k});\n",
+                c_byte_init(&bb),
+                n = bb.len().max(1),
+                k = bb.len()
+            ));
+        }
+        out.push_str(&format!(
+            "        (void){}({ca}pa, ({la_ty}){la}, {cb}pb, ({lb_ty}){lb});\n\
+             \x20       free(pa); free(pb);\n",
+            sig.name
+        ));
+    } else if is_dst_cap_src_len {
+        let parts: Vec<&str> = raw_args.split(',').map(str::trim).collect();
+        let cap: usize = parts
+            .first()?
+            .strip_prefix("cap=")
+            .unwrap_or(parts.first()?)
+            .parse()
+            .unwrap_or(0);
+        let (bs, s_null) = named_buf_bytes(parts.get(1)?)?;
+        let slen: usize = parts.get(2).and_then(|x| x.parse().ok()).unwrap_or(bs.len());
+        let dcast = match sig.params[0].ty {
+            CType::CharMutPtr => "(char *)",
+            CType::VoidMutPtr => "(void *)",
+            _ => "",
+        };
+        let scast = match sig.params[2].ty {
+            CType::ConstCharPtr => "(const char *)",
+            CType::ConstVoidPtr => "(const void *)",
+            _ => "",
+        };
+        let cap_ty = c_type_str(&sig.params[1].ty);
+        out.push_str(&format!(
+            "        uint8_t *dst = (uint8_t *)malloc({c});\n\
+             \x20       if ({cap}) memset(dst, 0xAA, {cap});\n",
+            c = cap.max(1)
+        ));
+        if s_null {
+            out.push_str("        uint8_t *src = NULL;\n");
+        } else {
+            out.push_str(&format!(
+                "        static const uint8_t raw[] = {{{}}};\n\
+                 \x20       uint8_t *src = (uint8_t *)malloc({n});\n\
+                 \x20       if ({k}) memcpy(src, raw, {k});\n\
+                 \x20       src[{k}] = 0;\n",
+                c_byte_init(&bs),
+                n = bs.len() + 1,
+                k = bs.len()
+            ));
+        }
+        if sig.params.len() == 4 {
+            let sl_ty = c_type_str(&sig.params[3].ty);
+            out.push_str(&format!(
+                "        (void){}({dcast}dst, ({cap_ty}){cap}, {scast}src, ({sl_ty}){slen});\n",
+                sig.name
+            ));
+        } else {
+            out.push_str(&format!(
+                "        (void){}({dcast}dst, ({cap_ty}){cap}, {scast}src);\n",
+                sig.name
+            ));
+        }
+        out.push_str("        free(dst); free(src);\n");
     } else if is_src_dst_cap {
         let parts: Vec<&str> = raw_args.split(',').map(str::trim).collect();
         let (bs, _) = named_buf_bytes(parts.first()?)?;
@@ -346,15 +480,32 @@ fn emit_single_call_block(sig: &CFuncSig, call_str: &str) -> Option<String> {
         }
         out.push_str("        free(buf);\n");
     } else if is_pure_scalar {
-        if sig.ret == CType::Void {
-            out.push_str(&format!("        {}({});\n", sig.name, raw_args));
-        } else {
-            out.push_str(&format!(
-                "        {} r = {}({});\n        printf(\"result=%lld\\n\", (long long)r);\n",
-                c_type_str(&sig.ret),
-                sig.name,
-                raw_args
-            ));
+        match sig.ret {
+            CType::Void => {
+                out.push_str(&format!("        {}({});\n", sig.name, raw_args));
+            }
+            CType::OpaquePtr => {
+                out.push_str(&format!(
+                    "        void *r = {}({});\n        printf(\"result=%s\\n\", r ? \"PTR\" : \"NULL\");\n",
+                    sig.name, raw_args
+                ));
+            }
+            CType::Float | CType::Double => {
+                out.push_str(&format!(
+                    "        {} r = {}({});\n        printf(\"result=%.9g\\n\", (double)r);\n",
+                    c_type_str(&sig.ret),
+                    sig.name,
+                    raw_args
+                ));
+            }
+            _ => {
+                out.push_str(&format!(
+                    "        {} r = {}({});\n        printf(\"result=%lld\\n\", (long long)r);\n",
+                    c_type_str(&sig.ret),
+                    sig.name,
+                    raw_args
+                ));
+            }
         }
     } else {
         return None;
@@ -400,8 +551,13 @@ pub fn synthesize_c_sequence_reproducer(
     };
 
     let mut out = String::new();
+    let linkage = if is_cpp && sig.is_extern_c {
+        "extern \"C\""
+    } else {
+        "extern"
+    };
     out.push_str(&format!(
-        "/* Auto-synthesized by verso v0.8.2 (zero hand-written tests)\n\
+        "/* Auto-synthesized by verso v{} (zero hand-written tests)\n\
          * Finding : [{}] {}\n\
          * Mode    : {seq_note}\n\
          * Detail  : {}\n\
@@ -413,8 +569,9 @@ pub fn synthesize_c_sequence_reproducer(
          #include <stdio.h>\n\
          #include <stdlib.h>\n\
          #include <string.h>\n\n\
-         extern {} {}({});\n\n\
+         {linkage} {} {}({});\n\n\
          int main(void) {{\n",
+        env!("CARGO_PKG_VERSION"),
         finding.kind,
         finding.input,
         finding.detail.replace("*/", "* /"),
@@ -469,7 +626,7 @@ fn test_repro_triggers(
     cmd.push("-o".into());
     cmd.push(bin_p.to_string_lossy().into_owned());
 
-    let Ok(bres) = run_command(&cmd, td, &BTreeMap::new(), false, &[], 15) else {
+    let Ok(bres) = compile_c_sandboxed(&cmd, td, &format!("repro_link_{step_id}"), &[], 15) else {
         return false;
     };
     if bres.exit_code != 0 {
@@ -525,7 +682,8 @@ pub fn synthesize_and_minimize_reproducer(
         });
     }
 
-    // Compile uninstrumented UBSan+ASan target object files once for fast ddmin relinking (~60ms/step)
+    // Compile uninstrumented UBSan+ASan target object files once inside OS sandbox for fast ddmin relinking (~60ms/step)
+    let cc_read_dirs = collect_c_read_dirs(c_files, include_dirs);
     let mut target_objs = Vec::new();
     for (i, cf) in c_files.iter().enumerate() {
         let obj = td.join(format!("ddmin_target_{i}.o"));
@@ -548,7 +706,8 @@ pub fn synthesize_and_minimize_reproducer(
         bcmd.push(cf.to_string_lossy().into_owned());
         bcmd.push("-o".into());
         bcmd.push(obj.to_string_lossy().into_owned());
-        let Ok(bres) = run_command(&bcmd, td, &BTreeMap::new(), false, &[], 20) else {
+        let Ok(bres) = compile_c_sandboxed(&bcmd, td, &format!("repro_obj_{i}"), &cc_read_dirs, 20)
+        else {
             return Some(ReproResult {
                 code: single_code,
                 verified: false,

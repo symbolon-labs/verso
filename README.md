@@ -1,4 +1,4 @@
-# `verso` v0.8.1 — Host-Owned Verification Gate, 5-Language Zero-Test Synthesis & Allowlist Agent Cage
+# `verso` v0.8.2 — Host-Owned Verification Gate, 5-Language Zero-Test Synthesis & Allowlist Agent Cage
 
 `verso` is a **zero-dependency** Rust binary (`std`-only, `~1.6 MB` macOS arm64 / static Linux `x86_64` & `aarch64` musl) built by **Symbolon Labs** out of 25 empirical studies (`BW.06`–`BW.30`) on coding-agent patch verification.
 
@@ -13,7 +13,7 @@ Instead of asking a language model whether its own patch is safe, `verso` separa
   - **Python (`.py` / `--python`):** Runs AST-parsed, `sys.settrace` line-coverage-guided fuzzing **directly inside macOS Seatbelt `(deny default)`** (zero host reads, zero writes, zero network) to catch unhandled exceptions and `NaN`/`Inf` blowups.
 - **Automated stateful `ddmin` reproducer minimizer (`--repro <out.c>`):** Verifies every C/C++ finding inside the OS sandbox; when a bug depends on prior static/global state (1-call exits `0`), delta-minimizes the Stage A call trace (recovered cleanly via async-signal-safe crash-ring dumps) down to a compiling minimal multi-call `repro.c` (e.g. 370 calls → 2 calls).
 - **Polyglot semantic behavioral regression diff (`verso bdiff`):** Compares base (`HEAD` or `--old`) vs candidate (`--git`, `--staged`, `--overlay`, `--patch`, or `--new`) in parallel across C, C++, Rust, Python, and Zig, reporting concrete `input : base_out -> candidate_out` shifts and `NEW_FAULT` / `FIXED_FAULT` deltas.
-- **Hardened allowlist OS agent cage, build-time sandboxing, fail-closed multi-language probing, transactional rollback & HMAC-SHA256 receipts (`v0.8.1`):**
+- **Hardened allowlist OS agent cage, build-time sandboxing, fail-closed multi-language probing, transactional rollback & HMAC-SHA256 receipts (`v0.8.2`):**
   - **Allowlist OS-enforced agent sandbox (`verso run`):** Executes coding agents inside macOS Seatbelt `(deny default)` or a Linux `bubblewrap` **strict allowlist mount namespace** (never `--ro-bind / /`): only OS runtime libs, minimal safe `/etc` entries (no `/etc/passwd` or `/etc/shadow`), toolchain subdirs (`.rustup`, `.cargo`, `.cache/zig`), explicit `--agent-read <dir>` paths, and the ephemeral workspace are visible; `$HOME`, sibling repos, host `/tmp`, and the live repo do not exist in the cage. Inherited host environment variables are scrubbed (`env_clear()` + safe toolchain baseline; pass individual API keys explicitly via `--agent-env <VAR>`). Outbound network is denied by default (`--agent-net` for API-backed agents; `--unsandboxed-agent` for explicit workspace-copy-only opt-in).
   - **Build-time sandboxing (`verso check`, `verso probe --rust`):** Runs `cargo test --no-run` and sandboxed `build_cmd` steps inside the same allowlist OS workspace sandbox (no network, scrubbed env, no host reads/writes outside toolchain + staging/target/build-tmp), mitigating malicious `build.rs` scripts and proc-macros during compilation (`"build_sandboxed": true` in receipts).
   - **Fail-closed multi-language probing & probe-only manifests (`verso run --probe`):** Probes **all** modified languages (C/C++, Rust, Python, Zig) with explicit `PASS` / `FAULT` / `ERROR` / `UNSUPPORTED` statuses, rejecting on any `FAULT` or `ERROR` (and rejecting `UNSUPPORTED` when `--probe-strict` is set). Supports empty `"profiles": []` manifests for probe-only runs without dummy noop profiles.
@@ -85,7 +85,7 @@ verso mcp --repo ./myrepo --manifest ./myrepo/verso.json --allow-apply --sign-ke
 ## GitHub Action (SARIF 2.1.0 → Code Scanning)
 
 ```yaml
-- uses: symbolon-labs/verso@v0.8.1
+- uses: symbolon-labs/verso@v0.8.2
   with:
     mode: probe
     files: src/parser.c

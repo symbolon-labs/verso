@@ -1,4 +1,4 @@
-//! VERSO CLI v0.8.1: allowlist OS-sandboxed agent cage & builds (read/write/net/env), fail-closed 5-language synthesis, transactional rollback apply, HMAC-SHA256 receipts, stateful ddmin, bdiff & SARIF/HTML.
+//! VERSO CLI v0.8.2: allowlist OS-sandboxed agent cage & builds (read/write/net/env), fail-closed 5-language synthesis, transactional rollback apply, HMAC-SHA256 receipts, stateful ddmin, bdiff & SARIF/HTML.
 
 mod bdiff;
 mod cage;
@@ -45,7 +45,7 @@ use std::process::ExitCode;
 
 fn usage() {
     eprintln!(
-        "verso 0.8.1 — Host-owned OS-sandboxed verification gate, fail-closed 5-language synthesis, transactional apply & HMAC receipts (Symbolon Labs)\n\
+        "verso 0.8.2 — Host-owned OS-sandboxed verification gate, fail-closed 5-language synthesis, transactional apply & HMAC receipts (Symbolon Labs)\n\
          \n\
          USAGE:\n\
          \tverso demo\n\

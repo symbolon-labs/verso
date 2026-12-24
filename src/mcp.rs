@@ -412,7 +412,7 @@ pub fn serve_stdio(
                 caps.insert("tools".into(), Json::Obj(BTreeMap::new()));
                 let mut info = BTreeMap::new();
                 info.insert("name".into(), Json::Str("verso".into()));
-                info.insert("version".into(), Json::Str("0.8.1".into()));
+                info.insert("version".into(), Json::Str("0.8.2".into()));
                 let mut res = BTreeMap::new();
                 res.insert("protocolVersion".into(), Json::Str("2024-11-05".into()));
                 res.insert("capabilities".into(), Json::Obj(caps));

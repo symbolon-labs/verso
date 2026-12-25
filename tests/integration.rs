@@ -1930,6 +1930,14 @@ pub fn buggy_prefix<'a>(s: &'a str, max_bytes: usize) -> &'a str {
 
 #[test]
 fn zero_flag_probe_auto_discovers_zig_inline_opaque_and_src_dst_oob() {
+    if !Command::new("zig")
+        .arg("version")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return;
+    }
     let root = fresh_dir("zeroflag-zig");
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join("build.zig"), "// marker for zero-flag zig discovery\n").unwrap();

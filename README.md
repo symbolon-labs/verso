@@ -30,7 +30,7 @@ Instead of asking a language model whether its own patch is safe, `verso` separa
 ## Empirical Zero-Test Results (Zero Test Files Written)
 
 ### 1. Untouched upstream GitHub C, Rust & Zig libraries
-Pointed `verso probe` directly at untouched production C, Rust, and Zig repositories with **zero wrapper code and zero hand-written tests** (9 upstream bug-fix PRs filed across 3 languages):
+Pointed `verso probe` directly at untouched production C, Rust, and Zig repositories with **zero wrapper code and zero hand-written tests** (8 open upstream bug-fix PRs across C & Rust, plus 0% FP across 22 clean C, Rust & Zig libraries):
 
 | Upstream repository | Lang | Stars | Probed APIs | Coverage / calls | Zero-test result |
 |---|---|---:|---:|---|---|
@@ -48,7 +48,6 @@ Pointed `verso probe` directly at untouched production C, Rust, and Zig reposito
 | **`clibs/buffer`** (`buffer.c`) | C | 203 | **19** | Handle graph (`buffer_new_with_size → buffer_slice`) | **Net-new heap OOBs found & PR filed:** [clibs/buffer#22](https://github.com/clibs/buffer/pull/22) (`buffer_slice` signed/unsigned underflow `memcpy(SIZE_MAX)` crash, `buffer_trim_right` underflow on `""`, post-`trim_left` `buffer_fill`/`resize` overflow) |
 | **`jlogicsoftware/voca_rs`** (`src/chop.rs`, `src/split.rs`) | Rust | 186 | **82** | 9,605 synthesized calls (debug / release / overflow) | **Net-new panics & release divergence found & PR filed:** [jlogicsoftware/voca_rs#29](https://github.com/jlogicsoftware/voca_rs/pull/29) (`char_at("", 1)` debug underflow / release wraparound, `char_at("rain", 4)` OOB panic, `code_points`/`max`/`min` panic on `\` via `stfu8`; fix verified `CLEAN` & 340 tests) |
 | **`clibs/wildcardcmp`** (`wildcardcmp.c`) | C | 21 | **1** | Synthesized `("a", "")` | **Net-new `SIGSEGV` found & PR filed:** [clibs/wildcardcmp#3](https://github.com/clibs/wildcardcmp/pull/3) (unguarded NULL deref + trailing-wildcard false match; fix verified `CLEAN` across `--cc dual` & ASan+UBSan) |
-| **`jedisct1/zig-lz4`** (`src/lz4.zig`, `src/lz4f.zig`) | Zig | 17 | **6** | 876 calls (`ReleaseSafe` vs `ReleaseFast`) | **Net-new integer overflow / `ReleaseFast` wraparound & OOB write found & PR filed:** [jedisct1/zig-lz4#4](https://github.com/jedisct1/zig-lz4/pull/4) (`decoderRingBufferSize` overflow/wraparound to `65547`, `compressFrameBound` overflow, `writeFrameHeader` checksum OOB; fix verified `CLEAN` & 19 tests across all opt modes) |
 | `kgabis/parson` | C | 4.7k | **69** *(up from 1)* | **386 / 1,844 edges** · 164k iters | **0 handle-graph FPs**; rediscovered `parson#238` (`json_parse_string_with_comments(NULL)` SEGV, verified 1-call `repro.c`) |
 | `kokke/tiny-regex-c` | C | 1.5k | **3 / 3 (100%)** | Stateless + `re_t` handle graph (`re_compile → re_matchp`) | **Rediscovered open bug** (`tiny-regex-c#101`, ASan `global-buffer-overflow` in both `re_match` and `re_compile → re_matchp`, `ddmin` 370 → 2 calls) |
 | `nemequ/munit` | C | 751 | **2** | Boundary grid (`0, 0`) | **Rediscovered open bug** (`munit#30`, divide-by-zero in `munit_rand_state_at_most`) |

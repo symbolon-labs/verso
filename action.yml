@@ -51,9 +51,9 @@ inputs:
     required: false
     default: "true"
   version:
-    description: "Release tag to download (e.g. v0.8.3) or 'source' to build with cargo"
+    description: "Release tag to download (e.g. v0.9.0) or 'source' to build with cargo"
     required: false
-    default: "v0.8.3"
+    default: "v0.9.0"
 
 outputs:
   sarif-file:

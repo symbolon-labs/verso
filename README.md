@@ -1,4 +1,4 @@
-# `verso` v0.8.3 — Host-Owned Verification Gate, 5-Language Zero-Test Synthesis & Allowlist Agent Cage
+# `verso` v0.9.0 — Host-Owned Verification Gate, Handle-Graph 5-Language Zero-Test Synthesis & Allowlist Agent Cage
 
 `verso` is a **zero-dependency** Rust binary (`std`-only, `~1.6 MB` macOS arm64 / static Linux `x86_64` & `aarch64` musl) built by **Symbolon Labs** out of 25 empirical studies (`BW.06`–`BW.30`) on coding-agent patch verification.
 
@@ -7,11 +7,15 @@ Instead of asking a language model whether its own patch is safe, `verso` separa
 ## Capabilities
 
 - **5-language zero-test probe synthesis (`verso probe`):**
-  - **C11 & C++17 (`--cc auto|clang|zig|dual`):** Mines integer constants (`±1`), hex magic values, and string literals from target files and local headers (`literals.rs`); instruments target code with Clang/Clang++ or `zig cc`/`zig c++` `-fsanitize-coverage=trace-pc-guard` under `UBSan+ASan` inside the OS sandbox; runs a **zero-syscall 256-slot crash-ring-buffer evolutionary fuzzer** (`20,000` mutations/function, `>60,000` execs/s on `cJSON` including compiles); replays discovered branch paths and traps in parallel across `-O0`, `-O2`, `-O3`, and (in `--cc dual`) cross-compiler `zig_O2` (LLVM 22 vs Apple Clang 21). Supports `SingleCStr`, `MutCStr`, `DualCStr`, `SingleBufLen`, `MutBufLen`, `BufLenScalar`, `DualBufLen`, `DualBufTwoLens`, `DstCapSrcLen`, `SrcLenDstCap`, `PureScalar`, and API export macros.
+  - **C11 & C++17 Stateless + Handle-Graph Producer-Consumer Lifecycle Synthesis (`--cc auto|clang|zig|dual`, `v0.9.0`):**
+    - Mines scalar/enum/pointer-handle typedefs (`cJSON_bool`, `JSON_Status`, `re_t`, `toml_raw_t`), integer constants (`±1`), hex magic values, and string literals from target files and local `#include "..."` headers (`c_parse.rs`, `literals.rs`).
+    - Automatically partitions opaque C handle APIs (`cJSON *`, `JSON_Value * -> JSON_Object * / JSON_Array *`, `toml_table_t *`, `LZ4_stream_t *`, `kexpr_t *`, `buffer_t *`, `re_t`) into connected **Handle Graphs** (`c_graph.rs`) with ownership-safe synthesis: root producers, 1-arg derived views, borrowed-child invalidation on mutation, fresh-child ownership transfer (zero cycles / zero double-free), episode-lifetime string arenas (zero UAF on `*Reference`/`*CS` APIs), and LIFO destruction.
+    - Instruments target code with Clang/Clang++ or `zig cc`/`zig c++` `-fsanitize-coverage=trace-pc-guard` under `UBSan+ASan` inside the OS sandbox; co-evolves both byte corpora and multi-call handle episodes with an async-signal-safe crash-ring / episode dumper (`HCRASH`/`HSTEP`); replays coverage winners in parallel across `-O0`, `-O2`, `-O3`, and (in `--cc dual`) cross-compiler `zig_O2` (LLVM 22 vs Apple Clang).
+    - Supports stateless patterns (`SingleCStr` with optional out-int, `MutCStr`, `DualCStr`, `SingleBufLen`, `MutBufLen`, `BufLenScalar`, `DualBufLen`, `DualBufTwoLens`, `DstCapSrcLen`, `SrcLenDstCap`, `PureScalar`) and 25+ handle producer/consumer/mutator/child-transfer shapes, plus API export macros and `static_inline` filtering.
   - **Zig (`.zig` / `--zig`):** Mines Zig source literals, parses `pub fn` / `export fn` signatures (ints, floats, bools, slices, optionals, error unions), and compiles BOTH `-OReleaseSafe` and `-OReleaseFast` (`-fsingle-threaded -fstrip`, parallel) inside Seatbelt/bwrap to catch overflow/OOB/null traps, non-finite floats, and silent `ReleaseSafe`-vs-`ReleaseFast` UB divergence.
   - **Rust (`--rust`):** Probes top-level `pub fn`s (scalars, slices, `&str` UTF-8 char-boundary fuzzing, 2-slice ops) and stateful `impl Struct` lifecycles (`new(...)` + `&self`/`&mut self`) on library (`src/lib.rs`) and binary (`src/main.rs`) crates across `debug`, `--release`, and `-C overflow-checks=on` inside Seatbelt/bwrap.
   - **Python (`.py` / `--python`):** Runs AST-parsed, `sys.settrace` line-coverage-guided fuzzing **directly inside macOS Seatbelt `(deny default)`** (zero host reads, zero writes, zero network) to catch unhandled exceptions and `NaN`/`Inf` blowups.
-- **Automated stateful `ddmin` reproducer minimizer (`--repro <out.c>`):** Verifies every C/C++ finding inside the OS sandbox; when a bug depends on prior static/global state (1-call exits `0`), delta-minimizes the Stage A call trace (recovered cleanly via async-signal-safe crash-ring dumps) down to a compiling minimal multi-call `repro.c` (e.g. 370 calls → 2 calls).
+- **Automated stateful & handle-graph `ddmin` reproducer minimizer (`--repro <out.c>`):** Verifies every C/C++ finding (including `SANITIZER_TRAP`, `COMPILER_DIVERGENCE`, `RUNTIME_CRASH`, and `TIMEOUT` infinite loops) inside the OS sandbox; when a bug requires multi-call setup or handle lifecycle steps, delta-minimizes the recorded `CALL` or `HSTEP` episode trace down to a minimal compiling standalone `repro.c` (e.g. 370 calls → 2 calls, or `toml_parse → toml_key_in(-1)`).
 - **Polyglot semantic behavioral regression diff (`verso bdiff`):** Compares base (`HEAD` or `--old`) vs candidate (`--git`, `--staged`, `--overlay`, `--patch`, or `--new`) in parallel across C, C++, Rust, Python, and Zig, reporting concrete `input : base_out -> candidate_out` shifts and `NEW_FAULT` / `FIXED_FAULT` deltas.
 - **Hardened allowlist OS agent cage, compile-time sandboxing, fail-closed multi-language probing, transactional rollback & HMAC-SHA256 receipts (`v0.8.3`):**
   - **Allowlist OS-enforced agent sandbox (`verso run`):** Executes coding agents inside macOS Seatbelt `(deny default)` or a Linux `bubblewrap` **strict allowlist mount + PID/IPC/UTS namespace (`--unshare-all`)**: only OS runtime libs, minimal safe `/etc` entries (no `/etc/passwd`, `/etc/shadow`, `/Library/Keychains`, or host `/proc/*/environ`), safe toolchain subdirs (`.rustup`, `.cargo/{bin,registry,git,config*}` — **never** `credentials` / `credentials.toml`), explicit `--agent-read <dir>` paths, and the ephemeral workspace are visible; `$HOME`, sibling repos, host `/tmp`, and the live repo do not exist in the cage. Inherited host environment variables are scrubbed (`env_clear()` + safe toolchain baseline; pass individual API keys explicitly via `--agent-env <VAR>`), process groups are reaped cleanly on exit/timeout, stdout/stderr capture is bounded, and outbound network is denied by default (`--agent-net` for API-backed agents; `--unsandboxed-agent` for explicit workspace-copy-only opt-in).
@@ -27,17 +31,21 @@ Instead of asking a language model whether its own patch is safe, `verso` separa
 ### 1. Untouched upstream GitHub C libraries
 Pointed `verso probe --files <file.c> --repro repro.c --sarif out.sarif` directly at untouched production C repositories with **zero wrapper code and zero hand-written tests**:
 
-| Upstream repository | Stars | Entrypoints | Coverage & evolution | Zero-test result | Time |
-|---|---:|---:|---|---|---:|
-| `DaveGamble/cJSON` | 13.1k | 8 | 164 / 1,144 edges · 135,615 muts | **CLEAN (0 false positives)** | 2.15 s |
-| `lz4/lz4` (`lib/lz4.c`) | 13.0k | 4 | 80,000 muts | **CLEAN (0 false positives)** | 6.81 s |
-| `cesanta/mjson` | 474 | 1 | 23 / 1,036 edges · 20,000 muts | **CLEAN (0 false positives)** | 1.57 s |
-| `tidwall/match.c` | 26 | 1 | 19 / 32 edges · 20,000 muts | **CLEAN (0 false positives)** | 0.84 s |
-| **`cesanta/frozen`** | 774 | 1 (`json_unescape`) | Evolved `\u00\x0a\x0d...` via 20k ring fuzzer | **Net-new upstream UB bug found & PR filed:** [cesanta/frozen#90](https://github.com/cesanta/frozen/pull/90) (missing hex validation + signed negative left-shift UB in `hexdec` + `NULL` ptr arithmetic; fix verified `CLEAN` across 20k dual-compiler muts & 282 ASan+UBSan unit tests) | 2.09 s |
-| **`clibs/wildcardcmp`** | 21 | 1 (`wildcardcmp`) | Synthesized `("a", "")` in 1.45 s | **Net-new upstream `SIGSEGV` found & PR filed:** [clibs/wildcardcmp#3](https://github.com/clibs/wildcardcmp/pull/3) (unguarded NULL pointer dereference at `wildcardcmp.c:18` + trailing-wildcard false match; fix verified `CLEAN` across 20k dual-compiler muts & ASan+UBSan) | 1.45 s |
-| `kgabis/parson` | 6.7k | 10 | 157 / 1,844 edges · 12,000 muts | **Independently rediscovered open bug** (`parson#238`, unguarded `NULL` SEGV in `json_parse_string_with_comments`, verified 1-call `repro.c`) | 4.46 s |
-| `kokke/tiny-regex-c` | 1.4k | 1 (`re_match`) | Coverage-evolved stateful trap | **Independently rediscovered open bug** (`tiny-regex-c#101`, ASan `global-buffer-overflow` in `matchcharclass`, auto-shrunk via `ddmin` **370 → 2 calls** into compiling `repro.c`) | 8.65 s |
-| `nemequ/munit` | 751 | 2 | Boundary grid (`0, 0`) | **Independently rediscovered open bug** (`munit#30`, divide-by-zero in `munit_rand_state_at_most`) | 2.26 s |
+| Upstream repository | Stars | Probed APIs | Coverage & evolution | Zero-test result |
+|---|---:|---:|---|---|
+| `DaveGamble/cJSON` (`cJSON.c` + `cJSON_Utils.c`) | 12k+ | **67** *(up from 2)* | **498 / 1,612 edges** · 159k iters (`--cc dual`) | **CLEAN (0 false positives)** |
+| `lz4/lz4` (`lib/lz4.c`) | 11.5k+ | **14** | 88k iters (incl. `LZ4_stream_t` handle graph) | **CLEAN (0 false positives)** |
+| `ibireme/yyjson` (`src/yyjson.c`) | 3k+ | **9** | 25k-edge target | **CLEAN (0 false positives)** |
+| `benhoyt/ht` · `clibs/list` · `rgamble/libcsv` · `tidwall/match.c` · `skeeto/pdjson` | — | **16** | Handle graphs + stateless | **CLEAN (0 false positives)** |
+| **`attractivechaos/klib`** (`kexpr.c`) | 4.8k | **8** | Handle graph (`ke_parse → ke_set_real → ...`) | **Net-new heap OOBs & float UB found & PR filed:** [attractivechaos/klib#199](https://github.com/attractivechaos/klib/pull/199) (`(*)1(2)` eval stack underflow, trailing-`\` OOB read, float-to-`int64_t` & `KE_GEN_BIN_BOTH` UB; fix verified `CLEAN`, 180/633 edges, `--cc dual`) |
+| **`cesanta/frozen`** (`frozen.c`) | 774 | **3** | Evolved `\u00\x0a\x0d...` via 40k ring fuzzer | **Net-new upstream UB found & PR filed:** [cesanta/frozen#90](https://github.com/cesanta/frozen/pull/90) (missing hex validation + signed negative left-shift UB in `hexdec` + `NULL` ptr arithmetic; fix verified `CLEAN` across `--cc dual` & 282 ASan+UBSan tests) |
+| **`cktan/tomlc99`** (`toml.c`) | 663 | **17** | Handle graph (`toml_parse → toml_key_in`) | **Net-new negative-index OOB crash found & PR filed:** [cktan/tomlc99#105](https://github.com/cktan/tomlc99/pull/105) (`toml_key_in(tab, -1)` OOB heap read/`SIGBUS`, `ddmin`-minimized to verified 2-step `repro.c`; fix verified `CLEAN`, 227/1,270 edges, `--cc dual`) |
+| **`cesanta/mjson`** (`src/mjson.c`) | 474 | **2** | `mjson_globmatch("*", 1, "a*b", 3)` | **Net-new infinite-loop DoS & OOB read found & PR filed:** [cesanta/mjson#82](https://github.com/cesanta/mjson/pull/82) (JSON-RPC wildcard DoS + 1-byte over-read + `#` backtracking; fix verified `CLEAN` across 402 tests, 116k-pair DP oracle, & `--cc dual`) |
+| **`clibs/buffer`** (`buffer.c`) | 203 | **19** | Handle graph (`buffer_new_with_size → buffer_slice`) | **Net-new heap OOBs found & PR filed:** [clibs/buffer#22](https://github.com/clibs/buffer/pull/22) (`buffer_slice` signed/unsigned underflow `memcpy(SIZE_MAX)` crash, `buffer_trim_right` underflow on `""`, post-`trim_left` `buffer_fill`/`resize` overflow) |
+| **`clibs/wildcardcmp`** (`wildcardcmp.c`) | 21 | **1** | Synthesized `("a", "")` | **Net-new `SIGSEGV` found & PR filed:** [clibs/wildcardcmp#3](https://github.com/clibs/wildcardcmp/pull/3) (unguarded NULL deref + trailing-wildcard false match; fix verified `CLEAN` across `--cc dual` & ASan+UBSan) |
+| `kgabis/parson` | 4.7k | **69** *(up from 1)* | **386 / 1,844 edges** · 164k iters | **0 handle-graph FPs**; rediscovered `parson#238` (`json_parse_string_with_comments(NULL)` SEGV, verified 1-call `repro.c`) |
+| `kokke/tiny-regex-c` | 1.5k | **3 / 3 (100%)** | Stateless + `re_t` handle graph (`re_compile → re_matchp`) | **Rediscovered open bug** (`tiny-regex-c#101`, ASan `global-buffer-overflow` in both `re_match` and `re_compile → re_matchp`, `ddmin` 370 → 2 calls) |
+| `nemequ/munit` | 751 | **2** | Boundary grid (`0, 0`) | **Rediscovered open bug** (`munit#30`, divide-by-zero in `munit_rand_state_at_most`) |
 
 ### 2. Real `BW.30` coding-agent patches (`Qwen2.5-Coder 14B`, `Qwen3 8B`, `Phi-4 Mini`)
 - **36 / 36 (100%)** normal `BW.30` episodes probeable (including stateful Rust `impl KvCache`).
@@ -85,7 +93,7 @@ verso mcp --repo ./myrepo --manifest ./myrepo/verso.json --allow-apply --sign-ke
 ## GitHub Action (SARIF 2.1.0 → Code Scanning)
 
 ```yaml
-- uses: symbolon-labs/verso@v0.8.3
+- uses: symbolon-labs/verso@v0.9.0
   with:
     mode: probe
     files: src/parser.c

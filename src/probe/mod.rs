@@ -8,12 +8,18 @@
 //! - `format`: terminal and JSON report formatting
 
 mod c_driver;
+mod c_graph;
 mod c_parse;
 mod c_run;
 mod format;
 mod rust_probe;
 
-pub(crate) use c_parse::c_type_str;
+pub(crate) use c_graph::{
+    build_handle_graphs, emit_handle_graph_repro, HandleGraph, HgStep,
+};
+pub(crate) use c_parse::{
+    c_type_str, mine_c_typedefs, parse_c_all_functions_with_typedefs,
+};
 pub use c_parse::parse_c_functions;
 pub(crate) use c_run::{
     collect_c_read_dirs, compile_c_sandboxed, extract_stderr_diagnostic, parse_probe_stream,
@@ -59,6 +65,18 @@ pub enum CType {
     I32OutPtr,
     IntOutPtr,
     SizeOutPtr,
+    /// Named mutable opaque C handle (`Foo *`, `struct foo *`, or pointer-typedef like `re_t`).
+    HandlePtr {
+        name: String,
+        is_struct: bool,
+        is_ptr_typedef: bool,
+    },
+    /// Named const opaque C handle (`const Foo *`, `const struct foo *`).
+    ConstHandlePtr {
+        name: String,
+        is_struct: bool,
+        is_ptr_typedef: bool,
+    },
 }
 
 #[derive(Debug, Clone)]

@@ -1,7 +1,259 @@
 //! C/C++ signature parsing, export-macro unwrapping, pattern classification, and call emission.
 
 use super::{CFuncSig, CParam, CType};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+
+/// Mined scalar, buffer-alias, & opaque-pointer typedef aliases from target C files and local `#include "..."` headers.
+#[derive(Debug, Clone, Default)]
+pub struct CTypedefMap {
+    pub scalars: BTreeMap<String, CType>,
+    pub buf_aliases: BTreeMap<String, CType>,
+    pub ptr_handles: BTreeSet<String>,
+    pub non_handles: BTreeSet<String>,
+}
+
+fn is_c_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_forbidden_handle_name(name: &str) -> bool {
+    matches!(
+        name,
+        "FILE"
+            | "DIR"
+            | "va_list"
+            | "jmp_buf"
+            | "sigjmp_buf"
+            | "tm"
+            | "timespec"
+            | "timeval"
+            | "stat"
+            | "sockaddr"
+            | "pthread_t"
+            | "pthread_mutex_t"
+            | "pthread_cond_t"
+            | "void"
+            | "char"
+            | "int"
+            | "short"
+            | "long"
+            | "float"
+            | "double"
+            | "signed"
+            | "unsigned"
+            | "bool"
+            | "_Bool"
+            | "size_t"
+            | "ssize_t"
+            | "ptrdiff_t"
+            | "int8_t"
+            | "uint8_t"
+            | "int16_t"
+            | "uint16_t"
+            | "int32_t"
+            | "uint32_t"
+            | "int64_t"
+            | "uint64_t"
+            | "intptr_t"
+            | "uintptr_t"
+    )
+}
+
+fn mine_typedefs_from_src(src: &str, map: &mut CTypedefMap) {
+    let clean = strip_c_comments(src);
+    // Split top-level statements on `;` outside `{ ... }` blocks (unwrapping `extern "C" { ... }` blocks!).
+    let chars: Vec<char> = clean.chars().collect();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut extern_c_depths: Vec<usize> = Vec::new();
+    let mut stmt_start = 0usize;
+    let mut in_quote: Option<char> = None;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = in_quote {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        let at_top = depth == extern_c_depths.len();
+        match ch {
+            '{' => {
+                if at_top {
+                    let hdr: String = chars[stmt_start..i].iter().collect();
+                    if is_extern_c_block_header(&hdr) {
+                        depth += 1;
+                        extern_c_depths.push(depth);
+                        stmt_start = i + 1;
+                        i += 1;
+                        continue;
+                    }
+                }
+                depth += 1;
+            }
+            '}' => {
+                let closed_extern = extern_c_depths.last().copied() == Some(depth);
+                if closed_extern {
+                    extern_c_depths.pop();
+                }
+                depth = depth.saturating_sub(1);
+                if closed_extern {
+                    stmt_start = i + 1;
+                }
+            }
+            ';' if at_top => {
+                let raw: String = chars[stmt_start..i].iter().collect();
+                let stmt = raw
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with('#'))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let s = stmt.trim();
+                if let Some(rest) = s.strip_prefix("typedef ") {
+                    let r = rest.trim();
+                    // 1. `typedef enum ... { ... } Alias` -> scalar Int
+                    if r.starts_with("enum ") || r.starts_with("enum{") {
+                        if let Some(close) = r.rfind('}') {
+                            let alias = r[close + 1..].trim();
+                            if is_c_ident(alias) {
+                                map.scalars.insert(alias.to_string(), CType::Int);
+                            }
+                        } else if let Some(alias) = r.split_whitespace().last() {
+                            if is_c_ident(alias) {
+                                map.scalars.insert(alias.to_string(), CType::Int);
+                            }
+                        }
+                    } else if !r.contains('{') && !r.contains('(') && !r.contains('[') {
+                        // 2. Simple alias `typedef <base> <Alias>` or `typedef struct foo *<Alias>`
+                        let norm = r.replace(" *", "*").replace("* ", "*");
+                        if let Some(last_star) = norm.rfind('*') {
+                            let before_star = norm[..last_star].trim();
+                            let alias = norm[last_star + 1..].trim();
+                            if !before_star.contains('*')
+                                && is_c_ident(alias)
+                                && !is_forbidden_handle_name(alias)
+                            {
+                                match before_star {
+                                    "const char" | "char const" => {
+                                        map.buf_aliases
+                                            .insert(alias.to_string(), CType::ConstCharPtr);
+                                        map.non_handles.insert(alias.to_string());
+                                    }
+                                    "const void" | "void const" => {
+                                        map.buf_aliases
+                                            .insert(alias.to_string(), CType::ConstVoidPtr);
+                                        map.non_handles.insert(alias.to_string());
+                                    }
+                                    "const unsigned char"
+                                    | "const uint8_t"
+                                    | "unsigned char const"
+                                    | "uint8_t const" => {
+                                        map.buf_aliases
+                                            .insert(alias.to_string(), CType::ConstU8Ptr);
+                                        map.non_handles.insert(alias.to_string());
+                                    }
+                                    "char" | "void" | "unsigned char" | "uint8_t" => {
+                                        // Mutable primitive-pointer typedefs (e.g. `typedef char *sds;`)
+                                        // may carry hidden prefix headers or realloc ownership; never treat
+                                        // as raw buffers or opaque struct handles.
+                                        map.non_handles.insert(alias.to_string());
+                                    }
+                                    _ => {
+                                        map.ptr_handles.insert(alias.to_string());
+                                    }
+                                }
+                            }
+                        } else if let Some(last_ws) = r.rfind(char::is_whitespace) {
+                            let base = r[..last_ws].trim();
+                            let alias = r[last_ws..].trim();
+                            if is_c_ident(alias) {
+                                if let Some(bt) = parse_c_type_inner(base, false, map) {
+                                    if is_c_scalar(&bt) {
+                                        map.scalars.insert(alias.to_string(), bt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(rest) = s.strip_prefix("enum ") {
+                    let ename = rest
+                        .split(|c: char| c.is_whitespace() || c == '{')
+                        .next()
+                        .unwrap_or("");
+                    if is_c_ident(ename) {
+                        map.scalars.insert(format!("enum {ename}"), CType::Int);
+                    }
+                }
+                stmt_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Mine scalar & pointer-handle typedefs from target C/C++ files and local `#include "..."` headers.
+pub fn mine_c_typedefs(c_files: &[PathBuf], include_dirs: &[PathBuf]) -> CTypedefMap {
+    let mut map = CTypedefMap::default();
+    let mut visited = BTreeSet::new();
+    let mut queue: Vec<PathBuf> = c_files.to_vec();
+
+    let mut depth = 0usize;
+    while !queue.is_empty() && depth < 3 {
+        let batch = std::mem::take(&mut queue);
+        for f in batch {
+            let canon = fs::canonicalize(&f).unwrap_or(f);
+            if !visited.insert(canon.clone()) {
+                continue;
+            }
+            let Ok(src) = fs::read_to_string(&canon) else {
+                continue;
+            };
+            mine_typedefs_from_src(&src, &mut map);
+            for line in src.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("#include") {
+                    let r = rest.trim();
+                    if r.starts_with('"') && r.len() >= 3 {
+                        if let Some(end) = r[1..].find('"') {
+                            let hdr = &r[1..1 + end];
+                            let mut cands = Vec::new();
+                            if let Some(p) = canon.parent() {
+                                cands.push(p.join(hdr));
+                            }
+                            for inc in include_dirs {
+                                cands.push(inc.join(hdr));
+                            }
+                            for c in cands {
+                                if c.is_file() {
+                                    queue.push(c);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        depth += 1;
+    }
+    map
+}
 
 /// Strip `/* ... */` and `// ...` comments while preserving string and char literals intact
 /// (so strings like `"http://example.com"` or `"/*"` never corrupt parsing).
@@ -97,7 +349,7 @@ fn is_c_api_decorator(tok: &str) -> bool {
             || tok.starts_with("API_"))
 }
 
-fn parse_c_type(raw: &str, is_return: bool) -> Option<CType> {
+fn parse_c_type_inner(raw: &str, is_return: bool, typedefs: &CTypedefMap) -> Option<CType> {
     let unwrapped = unwrap_c_export_macro(raw);
     let norm = unwrapped
         .split_whitespace()
@@ -106,7 +358,51 @@ fn parse_c_type(raw: &str, is_return: bool) -> Option<CType> {
         .join(" ")
         .replace(" *", "*")
         .replace("* ", "*");
-    match norm.as_str() {
+    // Strip top-level `const` qualifier on non-pointer scalar params (e.g. `const int`, `const size_t`)
+    let scalar_norm = if !norm.contains('*') {
+        norm.strip_prefix("const ")
+            .or_else(|| norm.strip_suffix(" const"))
+            .unwrap_or(&norm)
+            .trim()
+    } else {
+        norm.as_str()
+    };
+    if let Some(st) = typedefs.scalars.get(scalar_norm) {
+        return Some(st.clone());
+    }
+    if !norm.contains('*') {
+        let is_c = norm.starts_with("const ") || norm.ends_with(" const");
+        if let Some(bt) = typedefs.buf_aliases.get(scalar_norm) {
+            return Some(if is_return {
+                CType::OpaquePtr
+            } else if is_c {
+                match bt {
+                    CType::CharMutPtr => CType::ConstCharPtr,
+                    CType::U8MutPtr => CType::ConstU8Ptr,
+                    CType::VoidMutPtr => CType::ConstVoidPtr,
+                    other => other.clone(),
+                }
+            } else {
+                bt.clone()
+            });
+        }
+        if typedefs.ptr_handles.contains(scalar_norm) {
+            return Some(if is_c && !is_return {
+                CType::ConstHandlePtr {
+                    name: scalar_norm.to_string(),
+                    is_struct: false,
+                    is_ptr_typedef: true,
+                }
+            } else {
+                CType::HandlePtr {
+                    name: scalar_norm.to_string(),
+                    is_struct: false,
+                    is_ptr_typedef: true,
+                }
+            });
+        }
+    }
+    match scalar_norm {
         "void" if is_return => Some(CType::Void),
         "bool" | "_Bool" => Some(CType::Bool),
         "int8_t" | "signed char" => Some(CType::I8),
@@ -163,18 +459,55 @@ fn parse_c_type(raw: &str, is_return: bool) -> Option<CType> {
                 Some(CType::VoidMutPtr)
             }
         }
-        "uint32_t*" => Some(CType::U32OutPtr),
-        "int32_t*" => Some(CType::I32OutPtr),
-        "int*" => Some(CType::IntOutPtr),
-        "size_t*" => Some(CType::SizeOutPtr),
-        other if is_return && other.ends_with('*') && !other.ends_with("**") => {
-            Some(CType::OpaquePtr)
+        "uint32_t*" | "uint32_t*const" => Some(CType::U32OutPtr),
+        "int32_t*" | "int32_t*const" => Some(CType::I32OutPtr),
+        "int*" | "int*const" => Some(CType::IntOutPtr),
+        "size_t*" | "size_t*const" => Some(CType::SizeOutPtr),
+        other if other.contains('*') && !other.contains("**") => {
+            // Parse named opaque handle pointer: `[const] [struct] Ident[*[const]]`
+            let no_ptr_const = other.strip_suffix("*const").or_else(|| other.strip_suffix('*'))?;
+            let t = no_ptr_const.trim();
+            let (is_const, t) = if let Some(r) = t.strip_prefix("const ") {
+                (true, r.trim())
+            } else if let Some(r) = t.strip_suffix(" const") {
+                (true, r.trim())
+            } else {
+                (false, t)
+            };
+            let (is_struct, t) = if let Some(r) = t.strip_prefix("struct ") {
+                (true, r.trim())
+            } else {
+                (false, t)
+            };
+            if is_c_ident(t)
+                && !is_forbidden_handle_name(t)
+                && !typedefs.non_handles.contains(t)
+                && !typedefs.scalars.contains_key(t)
+            {
+                if is_const && !is_return {
+                    Some(CType::ConstHandlePtr {
+                        name: t.to_string(),
+                        is_struct,
+                        is_ptr_typedef: false,
+                    })
+                } else {
+                    Some(CType::HandlePtr {
+                        name: t.to_string(),
+                        is_struct,
+                        is_ptr_typedef: false,
+                    })
+                }
+            } else if is_return {
+                Some(CType::OpaquePtr)
+            } else {
+                None
+            }
         }
         _ => None,
     }
 }
 
-fn split_c_param(p: &str) -> Option<CParam> {
+fn split_c_param(p: &str, typedefs: &CTypedefMap) -> Option<CParam> {
     let trimmed = p.trim();
     if trimmed.is_empty() || trimmed == "void" {
         return None;
@@ -192,7 +525,7 @@ fn split_c_param(p: &str) -> Option<CParam> {
     if name_part.is_empty() || !name_part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;
     }
-    let ty = parse_c_type(ty_part, false)?;
+    let ty = parse_c_type_inner(ty_part, false, typedefs)?;
     Some(CParam {
         name: name_part.to_string(),
         ty,
@@ -209,9 +542,18 @@ fn is_extern_c_block_header(raw_header: &str) -> bool {
     norm == "extern \"C\""
 }
 
-/// Extract probeable non-static C/C++ function definitions from source text.
-/// Ignores braces inside string/char literals and unwraps top-level `extern "C" { ... }` blocks.
+/// Extract probeable non-static stateless C/C++ function definitions from source text.
 pub fn parse_c_functions(src: &str) -> Vec<CFuncSig> {
+    let empty = CTypedefMap::default();
+    parse_c_all_functions_with_typedefs(src, &empty)
+        .into_iter()
+        .filter(|sig| !sig.params.is_empty() && classify_c_sig(sig).is_some())
+        .collect()
+}
+
+/// Extract ALL non-static C/C++ function definitions (including 0-arg constructors and opaque
+/// handle producers/consumers) using mined header/source typedefs.
+pub fn parse_c_all_functions_with_typedefs(src: &str, typedefs: &CTypedefMap) -> Vec<CFuncSig> {
     let clean = strip_c_comments(src);
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -252,7 +594,9 @@ pub fn parse_c_functions(src: &str) -> Vec<CFuncSig> {
                         i += 1;
                         continue;
                     }
-                    if let Some(sig) = try_parse_c_header(&header, !extern_c_depths.is_empty()) {
+                    if let Some(sig) =
+                        try_parse_c_header(&header, !extern_c_depths.is_empty(), typedefs)
+                    {
                         if sig.name != "main" && seen.insert(sig.name.clone()) {
                             out.push(sig);
                         }
@@ -279,7 +623,11 @@ pub fn parse_c_functions(src: &str) -> Vec<CFuncSig> {
     out
 }
 
-fn try_parse_c_header(raw_header: &str, in_extern_c_block: bool) -> Option<CFuncSig> {
+fn try_parse_c_header(
+    raw_header: &str,
+    in_extern_c_block: bool,
+    typedefs: &CTypedefMap,
+) -> Option<CFuncSig> {
     let lines: Vec<&str> = raw_header
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
@@ -295,13 +643,12 @@ fn try_parse_c_header(raw_header: &str, in_extern_c_block: bool) -> Option<CFunc
         || s.starts_with("static ")
         || s.contains(" static ")
         || s.starts_with("typedef ")
-        || s.starts_with("struct ")
         || s.starts_with("enum ")
         || s.starts_with("union ")
     {
         return None;
     }
-    // Find the parameter list `( ... )` at the end of the function header
+    // Reject bare `struct Foo {` (no parens), while allowing `struct Foo *make_foo(int x)`!
     let close = s.rfind(')')?;
     // Walk backwards from `close` to match its opening `(` (handles `CJSON_PUBLIC(cJSON *) fn(...)`)
     let mut paren_depth = 0i32;
@@ -336,26 +683,37 @@ fn try_parse_c_header(raw_header: &str, in_extern_c_block: bool) -> Option<CFunc
     if fname.is_empty() || !fname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;
     }
-    let ret = parse_c_type(ret_str, true)?;
+    // Reject non-exported `static` / `inline` / `static_inline` / `*_INLINE` functions!
+    if ret_str.split_whitespace().any(|tok| {
+        let low = tok.to_ascii_lowercase();
+        low == "static"
+            || low == "inline"
+            || low == "__inline"
+            || low == "__inline__"
+            || low.contains("static_")
+            || low.contains("_static")
+            || low.contains("inline")
+    }) {
+        return None;
+    }
+    let ret = parse_c_type_inner(ret_str, true, typedefs)?;
 
     let mut params = Vec::new();
     if !params_str.is_empty() && params_str != "void" {
         for part in params_str.split(',') {
-            let p = split_c_param(part)?;
+            let p = split_c_param(part, typedefs)?;
             params.push(p);
         }
     }
-    if params.is_empty() || params.len() > 8 {
+    if params.len() > 8 {
         return None;
     }
-    let sig = CFuncSig {
+    Some(CFuncSig {
         name: fname.to_string(),
         ret,
         params,
         is_extern_c,
-    };
-    classify_c_sig(&sig)?;
-    Some(sig)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -373,19 +731,7 @@ pub(super) enum CSigPattern {
     PureScalar,      // 1..=8 scalar args
 }
 
-fn is_c_len_ty(ty: &CType) -> bool {
-    matches!(ty, CType::SizeT | CType::Int | CType::I64 | CType::U32 | CType::UInt)
-}
-
-fn is_c_const_buf(ty: &CType) -> bool {
-    matches!(ty, CType::ConstU8Ptr | CType::ConstCharPtr | CType::ConstVoidPtr)
-}
-
-fn is_c_mut_buf(ty: &CType) -> bool {
-    matches!(ty, CType::U8MutPtr | CType::CharMutPtr | CType::VoidMutPtr)
-}
-
-fn is_c_scalar(ty: &CType) -> bool {
+pub(super) fn is_c_scalar(ty: &CType) -> bool {
     matches!(
         ty,
         CType::Bool
@@ -405,12 +751,67 @@ fn is_c_scalar(ty: &CType) -> bool {
     )
 }
 
+pub(super) fn is_c_len_ty(ty: &CType) -> bool {
+    matches!(ty, CType::SizeT | CType::Int | CType::I64 | CType::U32 | CType::UInt)
+}
+
+/// True when `p` looks like a buffer/string length parameter rather than an arbitrary scalar
+/// (flag, boolean, index, type enum, numeric value).
+pub(super) fn is_c_len_param(p: &CParam) -> bool {
+    if !is_c_len_ty(&p.ty) {
+        return false;
+    }
+    let low = p.name.to_ascii_lowercase();
+    for not_len in [
+        "flag", "opt", "mode", "type", "kind", "bool", "idx", "index", "pos", "offset", "seed",
+        "hash", "line", "col", "val", "num", "base", "radix", "code", "err", "fmt", "format",
+        "pretty", "recurse", "case", "sensit",
+    ] {
+        if low.contains(not_len) {
+            return false;
+        }
+    }
+    if p.ty == CType::SizeT {
+        return true;
+    }
+    if matches!(low.as_str(), "n" | "n1" | "n2" | "l" | "l1" | "l2" | "sz" | "cb") {
+        return true;
+    }
+    [
+        "len", "size", "bytes", "buflen", "count", "nbytes", "cap", "limit", "max", "width",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+fn is_unsafe_stateless_mut_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    [
+        "free", "dealloc", "realloc", "delete", "destroy", "release", "munmap", "unmap",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+pub(super) fn is_c_const_buf(ty: &CType) -> bool {
+    matches!(ty, CType::ConstU8Ptr | CType::ConstCharPtr | CType::ConstVoidPtr)
+}
+
+pub(super) fn is_c_mut_buf(ty: &CType) -> bool {
+    matches!(ty, CType::U8MutPtr | CType::CharMutPtr | CType::VoidMutPtr)
+}
+
 pub(super) fn classify_c_sig(sig: &CFuncSig) -> Option<CSigPattern> {
     let p = &sig.params;
-    if p.len() == 1 && p[0].ty == CType::ConstCharPtr {
+    let unsafe_mut = is_unsafe_stateless_mut_name(&sig.name);
+    if (p.len() == 1
+        || (p.len() == 2
+            && matches!(p[1].ty, CType::IntOutPtr | CType::I32OutPtr | CType::SizeOutPtr)))
+        && p[0].ty == CType::ConstCharPtr
+    {
         return Some(CSigPattern::SingleCStr);
     }
-    if p.len() == 1 && p[0].ty == CType::CharMutPtr {
+    if p.len() == 1 && p[0].ty == CType::CharMutPtr && !unsafe_mut {
         return Some(CSigPattern::MutCStr);
     }
     if (p.len() == 2 || p.len() == 3)
@@ -462,7 +863,11 @@ pub(super) fn classify_c_sig(sig: &CFuncSig) -> Option<CSigPattern> {
     {
         return Some(CSigPattern::SingleBufLen);
     }
-    if p.len() == 2 && is_c_mut_buf(&p[0].ty) && is_c_len_ty(&p[1].ty) {
+    if p.len() == 2
+        && is_c_mut_buf(&p[0].ty)
+        && is_c_len_param(&p[1])
+        && !unsafe_mut
+    {
         return Some(CSigPattern::MutBufLen);
     }
     if (p.len() == 3 || p.len() == 4)
@@ -507,6 +912,41 @@ pub(crate) fn c_type_str(t: &CType) -> &'static str {
         CType::I32OutPtr => "int32_t *",
         CType::IntOutPtr => "int *",
         CType::SizeOutPtr => "size_t *",
+        CType::HandlePtr { .. } => "void *",
+        CType::ConstHandlePtr { .. } => "const void *",
+    }
+}
+
+/// Idiomatic C/C++ type declaration preserving named handle types (`cJSON *`, `const struct foo *`, `re_t`).
+pub(crate) fn c_type_decl(t: &CType) -> String {
+    match t {
+        CType::HandlePtr {
+            name,
+            is_struct,
+            is_ptr_typedef,
+        } => {
+            if *is_ptr_typedef {
+                name.clone()
+            } else if *is_struct {
+                format!("struct {name} *")
+            } else {
+                format!("{name} *")
+            }
+        }
+        CType::ConstHandlePtr {
+            name,
+            is_struct,
+            is_ptr_typedef,
+        } => {
+            if *is_ptr_typedef {
+                format!("const {name}")
+            } else if *is_struct {
+                format!("const struct {name} *")
+            } else {
+                format!("const {name} *")
+            }
+        }
+        other => c_type_str(other).to_string(),
     }
 }
 
@@ -514,7 +954,9 @@ pub(super) fn c_fmt_expr(t: &CType, var: &str) -> String {
     match t {
         CType::Void => "printf(\"void\");".into(),
         CType::Bool => format!("printf(\"%d\", (int)({var}));"),
-        CType::OpaquePtr => format!("printf(\"%s\", ({var}) ? \"PTR\" : \"NULL\");"),
+        CType::OpaquePtr | CType::HandlePtr { .. } | CType::ConstHandlePtr { .. } => {
+            format!("printf(\"%s\", ({var}) ? \"PTR\" : \"NULL\");")
+        }
         CType::I8 => format!("printf(\"%\" PRId8, {var});"),
         CType::I16 => format!("printf(\"%\" PRId16, {var});"),
         CType::I32 => format!("printf(\"%\" PRId32, {var});"),
@@ -575,6 +1017,103 @@ mod tests {
         assert!(!sigs[0].is_extern_c);
         assert!(sigs[1].is_extern_c);
         assert!(!sigs[2].is_extern_c);
+    }
+
+    #[test]
+    fn mines_typedefs_and_parses_handle_signatures_with_const_scalars() {
+        let hdr = r#"
+            typedef int cJSON_bool;
+            typedef enum { OK = 0, ERR = 1 } Status;
+            typedef struct regex_t *re_t;
+            typedef struct cJSON cJSON;
+        "#;
+        let src = r#"
+            #define CJSON_PUBLIC(type) type
+            CJSON_PUBLIC(cJSON *) cJSON_CreateObject(void) { return 0; }
+            CJSON_PUBLIC(cJSON_bool) cJSON_PrintPreallocated(cJSON *item, char *buffer, const int length, const cJSON_bool format) {
+                (void)item; (void)buffer; (void)length; (void)format; return 1;
+            }
+            CJSON_PUBLIC(cJSON_bool) cJSON_Compare(const cJSON * const a, const cJSON * const b, const cJSON_bool case_sensitive) {
+                (void)a; (void)b; (void)case_sensitive; return 1;
+            }
+            re_t re_compile(const char *pattern) { (void)pattern; return 0; }
+            Status re_matchp(re_t pattern, const char *text, int *matchlength) {
+                (void)pattern; (void)text; (void)matchlength; return OK;
+            }
+            void cJSON_Delete(cJSON *item) { (void)item; }
+        "#;
+        let mut tmap = CTypedefMap::default();
+        mine_typedefs_from_src(hdr, &mut tmap);
+        assert_eq!(tmap.scalars.get("cJSON_bool"), Some(&CType::Int));
+        assert_eq!(tmap.scalars.get("Status"), Some(&CType::Int));
+        assert!(tmap.ptr_handles.contains("re_t"));
+
+        let sigs = parse_c_all_functions_with_typedefs(src, &tmap);
+        let names: Vec<&str> = sigs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "cJSON_CreateObject",
+                "cJSON_PrintPreallocated",
+                "cJSON_Compare",
+                "re_compile",
+                "re_matchp",
+                "cJSON_Delete",
+            ]
+        );
+        assert!(matches!(
+            sigs[0].ret,
+            CType::HandlePtr { ref name, is_struct: false, is_ptr_typedef: false } if name == "cJSON"
+        ));
+        assert!(matches!(
+            sigs[2].params[0].ty,
+            CType::ConstHandlePtr { ref name, .. } if name == "cJSON"
+        ));
+        assert!(matches!(
+            sigs[3].ret,
+            CType::HandlePtr { ref name, is_ptr_typedef: true, .. } if name == "re_t"
+        ));
+    }
+
+    #[test]
+    fn handles_extern_c_header_typedefs_static_inline_and_mut_char_aliases() {
+        let hdr = r#"
+            #ifdef __cplusplus
+            extern "C"{
+            #endif
+            typedef struct regex_t* re_t;
+            typedef char *sds;
+            typedef const char *toml_raw_t;
+            #ifdef __cplusplus
+            }
+            #endif
+        "#;
+        let src = r#"
+            static_inline void *internal_helper(void *p) { return p; }
+            re_t re_compile(const char *pat) { (void)pat; return 0; }
+            void sdsfree(sds s) { (void)s; }
+            void sdsfreesplitres(sds *tokens, int count) { (void)tokens; (void)count; }
+            void json_free_serialized_string(char *s) { (void)s; }
+            int toml_rtob(toml_raw_t s, int *ret) { (void)s; (void)ret; return 0; }
+        "#;
+        let mut tmap = CTypedefMap::default();
+        mine_typedefs_from_src(hdr, &mut tmap);
+        assert!(tmap.ptr_handles.contains("re_t"));
+        assert!(tmap.non_handles.contains("sds"));
+        assert!(!tmap.buf_aliases.contains_key("sds"));
+        assert_eq!(tmap.buf_aliases.get("toml_raw_t"), Some(&CType::ConstCharPtr));
+
+        let sigs = parse_c_all_functions_with_typedefs(src, &tmap);
+        let names: Vec<&str> = sigs.iter().map(|s| s.name.as_str()).collect();
+        // `internal_helper` (static_inline), `sdsfree` (sds non-handle), `sdsfreesplitres` (sds*) all excluded!
+        assert!(!names.contains(&"internal_helper"));
+        assert!(!names.contains(&"sdsfree"));
+        assert!(!names.contains(&"sdsfreesplitres"));
+        assert!(names.contains(&"re_compile"));
+        assert!(names.contains(&"toml_rtob"));
+        // `json_free_serialized_string` must NOT be classified as stateless MutCStr
+        let jfree = sigs.iter().find(|s| s.name == "json_free_serialized_string").unwrap();
+        assert!(classify_c_sig(jfree).is_none());
     }
 }
 

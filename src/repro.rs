@@ -6,7 +6,8 @@
 //! deny-default sandbox to shrink hundreds of calls down to the minimal triggering sequence.
 
 use crate::probe::{
-    c_type_str, collect_c_read_dirs, compile_c_sandboxed, CFuncSig, CType, ProbeFinding,
+    c_type_str, collect_c_read_dirs, compile_c_sandboxed, emit_handle_graph_repro, CFuncSig,
+    CType, HandleGraph, HgStep, ProbeFinding,
 };
 use crate::sandbox::run_command;
 use std::collections::BTreeMap;
@@ -83,7 +84,12 @@ fn emit_single_call_block(sig: &CFuncSig, call_str: &str) -> Option<String> {
     let close = call_str.rfind(')')?;
     let raw_args = &call_str[open + 1..close];
 
-    let is_cstr_1 = sig.params.len() == 1
+    let is_cstr_1 = (sig.params.len() == 1
+        || (sig.params.len() == 2
+            && matches!(
+                sig.params[1].ty,
+                CType::IntOutPtr | CType::I32OutPtr | CType::SizeOutPtr
+            )))
         && matches!(sig.params[0].ty, CType::ConstCharPtr | CType::CharMutPtr);
     let is_dual_cstr = (sig.params.len() == 2 || sig.params.len() == 3)
         && sig.params[0].ty == CType::ConstCharPtr
@@ -148,6 +154,8 @@ fn emit_single_call_block(sig: &CFuncSig, call_str: &str) -> Option<String> {
                 | CType::U8MutPtr
                 | CType::CharMutPtr
                 | CType::VoidMutPtr
+                | CType::HandlePtr { .. }
+                | CType::ConstHandlePtr { .. }
         );
     let is_dual_buf = sig.params.len() == 3
         && matches!(
@@ -187,17 +195,36 @@ fn emit_single_call_block(sig: &CFuncSig, call_str: &str) -> Option<String> {
                 | CType::SizeOutPtr
                 | CType::Void
                 | CType::OpaquePtr
+                | CType::HandlePtr { .. }
+                | CType::ConstHandlePtr { .. }
         )
     });
 
     let mut out = String::from("    {\n");
     if is_cstr_1 {
-        if raw_args.trim() == "NULL" {
-            out.push_str(&format!("        (void){}(NULL);\n", sig.name));
+        let first_arg = raw_args.split(',').next().unwrap_or(raw_args).trim();
+        let out_setup = if sig.params.len() == 2 {
+            match sig.params[1].ty {
+                CType::I32OutPtr => "int32_t outv = 0;\n        ",
+                CType::SizeOutPtr => "size_t outv = 0;\n        ",
+                _ => "int outv = 0;\n        ",
+            }
         } else {
-            let (bytes, is_null) = named_buf_bytes(raw_args.trim())?;
+            ""
+        };
+        let out_arg = if sig.params.len() == 2 { ", &outv" } else { "" };
+        if first_arg == "NULL" {
+            out.push_str(&format!(
+                "        {out_setup}(void){}(NULL{out_arg});\n",
+                sig.name
+            ));
+        } else {
+            let (bytes, is_null) = named_buf_bytes(first_arg)?;
             if is_null {
-                out.push_str(&format!("        (void){}(NULL);\n", sig.name));
+                out.push_str(&format!(
+                    "        {out_setup}(void){}(NULL{out_arg});\n",
+                    sig.name
+                ));
             } else {
                 out.push_str(&format!(
                     "        static const uint8_t raw[] = {{{}}};\n\
@@ -205,7 +232,7 @@ fn emit_single_call_block(sig: &CFuncSig, call_str: &str) -> Option<String> {
                              \x20       char *s = (char *)malloc(n + 1);\n\
                              \x20       if (n) memcpy(s, raw, n);\n\
                              \x20       s[n] = '\\0';\n\
-                             \x20       (void){}(s);\n\
+                             \x20       {out_setup}(void){}(s{out_arg});\n\
                              \x20       free(s);\n",
                     c_byte_init(&bytes),
                     bytes.len(),
@@ -672,8 +699,8 @@ pub fn synthesize_and_minimize_reproducer(
         orig_len,
     )?;
 
-    // For COMPILER_DIVERGENCE without crash, return the clean 1-call reproducer directly
-    if finding.kind == "COMPILER_DIVERGENCE" {
+    // For COMPILER_DIVERGENCE or TIMEOUT without crash, return the clean 1-call reproducer directly
+    if finding.kind == "COMPILER_DIVERGENCE" || finding.kind == "TIMEOUT" {
         return Some(ReproResult {
             code: single_code,
             verified: true,
@@ -891,6 +918,238 @@ pub fn synthesize_and_minimize_reproducer(
         code: final_code,
         verified: true,
         call_count: final_seq.len(),
+        original_trace_len: orig_len,
+    })
+}
+
+/// Automatically synthesize, verify, and `ddmin`-minimize a standalone multi-call C/C++
+/// Handle-Graph lifecycle reproducer inside the OS deny-default sandbox.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn synthesize_and_minimize_handle_reproducer(
+    graph: &HandleGraph,
+    steps: &[HgStep],
+    crashed_in_cleanup: bool,
+    finding: &ProbeFinding,
+    c_files: &[PathBuf],
+    include_dirs: &[PathBuf],
+    is_cpp: bool,
+    cc_prefix: &[String],
+    td: &Path,
+    run_env: &BTreeMap<String, String>,
+) -> Option<ReproResult> {
+    if steps.is_empty() {
+        return None;
+    }
+    let target_hint = c_files
+        .first()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| if is_cpp { "target.cpp".into() } else { "target.c".into() });
+    let orig_len = steps.len();
+
+    let full_code = emit_handle_graph_repro(
+        graph,
+        steps,
+        finding,
+        &target_hint,
+        is_cpp,
+        cc_prefix,
+        orig_len,
+    )?;
+
+    if finding.kind == "COMPILER_DIVERGENCE" || finding.kind == "TIMEOUT" {
+        return Some(ReproResult {
+            code: full_code,
+            verified: true,
+            call_count: steps.len(),
+            original_trace_len: orig_len,
+        });
+    }
+
+    // Compile uninstrumented UBSan+ASan target objects once for fast sandboxed ddmin relinking
+    let cc_read_dirs = collect_c_read_dirs(c_files, include_dirs);
+    let mut target_objs = Vec::new();
+    for (i, cf) in c_files.iter().enumerate() {
+        let obj = td.join(format!("ddmin_hg_target_{i}.o"));
+        let mut bcmd: Vec<String> = if cc_prefix.is_empty() {
+            vec![if is_cpp { "clang++" } else { "clang" }.to_string()]
+        } else {
+            cc_prefix.to_vec()
+        };
+        bcmd.extend([
+            if is_cpp { "-std=c++17" } else { "-std=c11" }.to_string(),
+            "-O1".into(),
+            "-g".into(),
+            "-fsanitize=undefined,address".into(),
+            "-fno-sanitize-recover=all".into(),
+            "-c".into(),
+        ]);
+        for inc in include_dirs {
+            bcmd.push(format!("-I{}", inc.display()));
+        }
+        bcmd.push(cf.to_string_lossy().into_owned());
+        bcmd.push("-o".into());
+        bcmd.push(obj.to_string_lossy().into_owned());
+        let Ok(bres) = compile_c_sandboxed(&bcmd, td, &format!("hg_repro_obj_{i}"), &cc_read_dirs, 20)
+        else {
+            return Some(ReproResult {
+                code: full_code,
+                verified: false,
+                call_count: steps.len(),
+                original_trace_len: orig_len,
+            });
+        };
+        if bres.exit_code != 0 {
+            return Some(ReproResult {
+                code: full_code,
+                verified: false,
+                call_count: steps.len(),
+                original_trace_len: orig_len,
+            });
+        }
+        target_objs.push(obj);
+    }
+
+    let mut step_id = 100usize;
+    let check = |cand: &[HgStep], sid: &mut usize| -> Option<String> {
+        let code = emit_handle_graph_repro(
+            graph,
+            cand,
+            finding,
+            &target_hint,
+            is_cpp,
+            cc_prefix,
+            orig_len,
+        )?;
+        let ok = test_repro_triggers(&code, &target_objs, td, is_cpp, cc_prefix, run_env, *sid);
+        *sid += 1;
+        if ok { Some(code) } else { None }
+    };
+
+    // Confirm full episode reproduces before minimizing
+    let Some(mut best_code) = check(steps, &mut step_id) else {
+        return Some(ReproResult {
+            code: full_code,
+            verified: false,
+            call_count: steps.len(),
+            original_trace_len: orig_len,
+        });
+    };
+
+    if steps.len() == 1 {
+        return Some(ReproResult {
+            code: best_code,
+            verified: true,
+            call_count: 1,
+            original_trace_len: orig_len,
+        });
+    }
+
+    // If not crashing inside cleanup destructor, test if the final step alone reproduces
+    let (mut prefix, tail_opt): (Vec<HgStep>, Option<HgStep>) = if crashed_in_cleanup {
+        (steps.to_vec(), None)
+    } else {
+        let last = steps.last().cloned().unwrap();
+        if let Some(c1) = check(std::slice::from_ref(&last), &mut step_id) {
+            return Some(ReproResult {
+                code: c1,
+                verified: true,
+                call_count: 1,
+                original_trace_len: orig_len,
+            });
+        }
+        (steps[..steps.len() - 1].to_vec(), Some(last))
+    };
+
+    let mut best_steps: Vec<HgStep> = steps.to_vec();
+    let max_step_id = step_id + 18;
+    let mut n = 2usize;
+
+    while !prefix.is_empty() && step_id < max_step_id {
+        let len = prefix.len();
+        let chunk_size = len.div_ceil(n);
+        let chunks = n;
+        let mut reduced = false;
+
+        // Try reducing to a single chunk
+        for i in 0..chunks {
+            if step_id >= max_step_id {
+                break;
+            }
+            let s = i * chunk_size;
+            if s >= len {
+                break;
+            }
+            let e = (s + chunk_size).min(len);
+            let mut cand = prefix[s..e].to_vec();
+            if let Some(t) = &tail_opt {
+                cand.push(t.clone());
+            }
+            if cand.is_empty() {
+                continue;
+            }
+            if let Some(code) = check(&cand, &mut step_id) {
+                prefix = prefix[s..e].to_vec();
+                best_steps = cand;
+                best_code = code;
+                n = 2;
+                reduced = true;
+                break;
+            }
+        }
+        if reduced {
+            if prefix.len() <= 1 {
+                break;
+            }
+            continue;
+        }
+
+        // Try dropping one chunk
+        if chunks > 2 || len == 2 {
+            for i in 0..chunks {
+                if step_id >= max_step_id {
+                    break;
+                }
+                let s = i * chunk_size;
+                if s >= len {
+                    break;
+                }
+                let e = (s + chunk_size).min(len);
+                let mut cand = Vec::with_capacity(len - (e - s) + 1);
+                cand.extend_from_slice(&prefix[..s]);
+                cand.extend_from_slice(&prefix[e..]);
+                if let Some(t) = &tail_opt {
+                    cand.push(t.clone());
+                }
+                if cand.is_empty() {
+                    continue;
+                }
+                if let Some(code) = check(&cand, &mut step_id) {
+                    let mut next_p = Vec::with_capacity(len - (e - s));
+                    next_p.extend_from_slice(&prefix[..s]);
+                    next_p.extend_from_slice(&prefix[e..]);
+                    prefix = next_p;
+                    best_steps = cand;
+                    best_code = code;
+                    n = (n - 1).max(2);
+                    reduced = true;
+                    break;
+                }
+            }
+        }
+        if reduced {
+            continue;
+        }
+        if n >= len {
+            break;
+        }
+        n = (n * 2).min(len);
+    }
+
+    Some(ReproResult {
+        code: best_code,
+        verified: true,
+        call_count: best_steps.len(),
         original_trace_len: orig_len,
     })
 }

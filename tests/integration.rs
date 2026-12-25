@@ -1491,3 +1491,315 @@ CODEC_API void upper_inplace(char *s) {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn handle_graph_clean_opaque_c_library_has_zero_false_positives() {
+    let root = fresh_dir("hg-clean");
+    let hdr = root.join("doc.h");
+    let src = root.join("doc.c");
+    fs::write(
+        &hdr,
+        r#"#ifndef DOC_H
+#define DOC_H
+#include <stddef.h>
+typedef int DocBool;
+typedef struct Doc Doc;
+typedef struct DocObj DocObj;
+Doc *doc_new_object(void);
+Doc *doc_new_string_ref(const char *s);
+Doc *doc_new_number(double v);
+DocObj *doc_get_object(const Doc *d);
+DocBool doc_obj_set_string(DocObj *o, const char *k, const char *v);
+DocBool doc_obj_set_child(DocObj *o, const char *k, Doc *child);
+Doc *doc_obj_get(const DocObj *o, const char *k);
+DocBool doc_obj_remove(DocObj *o, const char *k);
+Doc *doc_duplicate(const Doc *d);
+DocBool doc_equals(const Doc *a, const Doc *b);
+DocBool doc_print_buf(const Doc *d, char *buf, const int cap, const DocBool pretty);
+void doc_free(Doc *d);
+#endif
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &src,
+        r#"#include "doc.h"
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+struct DocEntry {
+    char *key;
+    Doc *val;
+    struct DocEntry *next;
+};
+
+struct DocObj {
+    struct DocEntry *head;
+};
+
+struct Doc {
+    int kind; /* 0=obj, 1=str_ref, 2=num */
+    struct DocObj obj;
+    const char *str_ref;
+    double num;
+};
+
+Doc *doc_new_object(void) {
+    Doc *d = (Doc *)calloc(1, sizeof(Doc));
+    if (d) d->kind = 0;
+    return d;
+}
+
+Doc *doc_new_string_ref(const char *s) {
+    if (!s) return NULL;
+    Doc *d = (Doc *)calloc(1, sizeof(Doc));
+    if (d) { d->kind = 1; d->str_ref = s; }
+    return d;
+}
+
+Doc *doc_new_number(double v) {
+    Doc *d = (Doc *)calloc(1, sizeof(Doc));
+    if (d) { d->kind = 2; d->num = v; }
+    return d;
+}
+
+DocObj *doc_get_object(const Doc *d) {
+    if (!d || d->kind != 0) return NULL;
+    return (DocObj *)&d->obj;
+}
+
+DocBool doc_obj_set_child(DocObj *o, const char *k, Doc *child) {
+    if (!o || !k || !child) { doc_free(child); return 0; }
+    for (struct DocEntry *e = o->head; e; e = e->next) {
+        if (strcmp(e->key, k) == 0) {
+            doc_free(e->val);
+            e->val = child;
+            return 1;
+        }
+    }
+    struct DocEntry *ne = (struct DocEntry *)calloc(1, sizeof(*ne));
+    if (!ne) { doc_free(child); return 0; }
+    size_t kl = strlen(k);
+    ne->key = (char *)malloc(kl + 1);
+    if (!ne->key) { free(ne); doc_free(child); return 0; }
+    memcpy(ne->key, k, kl + 1);
+    ne->val = child;
+    ne->next = o->head;
+    o->head = ne;
+    return 1;
+}
+
+DocBool doc_obj_set_string(DocObj *o, const char *k, const char *v) {
+    if (!o || !k || !v) return 0;
+    return doc_obj_set_child(o, k, doc_new_string_ref(v));
+}
+
+Doc *doc_obj_get(const DocObj *o, const char *k) {
+    if (!o || !k) return NULL;
+    for (struct DocEntry *e = o->head; e; e = e->next) {
+        if (strcmp(e->key, k) == 0) return e->val;
+    }
+    return NULL;
+}
+
+DocBool doc_obj_remove(DocObj *o, const char *k) {
+    if (!o || !k) return 0;
+    struct DocEntry **pp = &o->head;
+    while (*pp) {
+        if (strcmp((*pp)->key, k) == 0) {
+            struct DocEntry *dead = *pp;
+            *pp = dead->next;
+            free(dead->key);
+            doc_free(dead->val);
+            free(dead);
+            return 1;
+        }
+        pp = &(*pp)->next;
+    }
+    return 0;
+}
+
+Doc *doc_duplicate(const Doc *d) {
+    if (!d) return NULL;
+    if (d->kind == 1) return doc_new_string_ref(d->str_ref);
+    if (d->kind == 2) return doc_new_number(d->num);
+    Doc *copy = doc_new_object();
+    if (!copy) return NULL;
+    for (struct DocEntry *e = d->obj.head; e; e = e->next) {
+        Doc *cv = doc_duplicate(e->val);
+        if (cv) doc_obj_set_child(&copy->obj, e->key, cv);
+    }
+    return copy;
+}
+
+DocBool doc_equals(const Doc *a, const Doc *b) {
+    if (!a || !b || a->kind != b->kind) return 0;
+    if (a->kind == 1) return strcmp(a->str_ref, b->str_ref) == 0;
+    if (a->kind == 2) return a->num == b->num;
+    return 1;
+}
+
+DocBool doc_print_buf(const Doc *d, char *buf, const int cap, const DocBool pretty) {
+    if (!d || !buf || cap <= 1) return 0;
+    if (d->kind == 1 && d->str_ref) {
+        /* Read str_ref to verify episode-lifetime string arena prevents UAF! */
+        int n = snprintf(buf, (size_t)cap, "%s", d->str_ref);
+        return n >= 0 && n < cap;
+    }
+    int n = snprintf(buf, (size_t)cap, pretty ? "{ }\n" : "{}");
+    return n >= 0 && n < cap;
+}
+
+void doc_free(Doc *d) {
+    if (!d) return;
+    if (d->kind == 0) {
+        struct DocEntry *e = d->obj.head;
+        while (e) {
+            struct DocEntry *nx = e->next;
+            free(e->key);
+            doc_free(e->val);
+            free(e);
+            e = nx;
+        }
+    }
+    free(d);
+}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(VERSO_BIN)
+        .args([
+            "probe",
+            "--files",
+            src.to_str().unwrap(),
+            "-I",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "clean opaque handle C library MUST have 0 false positives:\n{s}"
+    );
+    assert!(s.contains("PROBE VERDICT: CLEAN"), "{s}");
+    assert!(s.contains("doc_obj_set_child") && s.contains("doc_print_buf") && s.contains("doc_free"), "{s}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn handle_graph_catches_lifecycle_oob_and_emits_verified_ddmin_repro() {
+    let root = fresh_dir("hg-bug");
+    let src = root.join("kv.c");
+    // Multi-call lifecycle bug: ONLY triggers when a handle is created via kv_create(),
+    // armed via kv_put(h, "BOOM", ...), and then read via kv_export(h, out, cap)!
+    // Neither kv_create, kv_put, nor kv_export ever crashes on a fresh handle alone.
+    fs::write(
+        &src,
+        r#"#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct KvStore KvStore;
+struct KvStore {
+    int armed;
+    char *tag;
+};
+
+KvStore *kv_create(void) {
+    return (KvStore *)calloc(1, sizeof(KvStore));
+}
+
+int kv_put(KvStore *kv, const char *key, const char *val) {
+    if (!kv || !key || !val) return 0;
+    if (strcmp(key, "BOOM") == 0) {
+        kv->armed = 1;
+    }
+    free(kv->tag);
+    size_t n = strlen(val);
+    kv->tag = (char *)malloc(n + 1);
+    if (kv->tag) memcpy(kv->tag, val, n + 1);
+    return 1;
+}
+
+int kv_export(const KvStore *kv, char *out, const int cap) {
+    if (!kv || !out || cap <= 0) return -1;
+    if (kv->armed) {
+        /* Lifecycle-only heap-buffer-overflow! */
+        out[cap + 16] = 'X';
+        return cap + 16;
+    }
+    out[0] = '\0';
+    return 0;
+}
+
+void kv_destroy(KvStore *kv) {
+    if (!kv) return;
+    free(kv->tag);
+    free(kv);
+}
+"#,
+    )
+    .unwrap();
+
+    let repro_c = root.join("kv_repro.c");
+    let out = Command::new(VERSO_BIN)
+        .args([
+            "probe",
+            "--files",
+            src.to_str().unwrap(),
+            "--repro",
+            repro_c.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success(),
+        "handle-graph probe must catch create -> put(\"BOOM\") -> export heap OOB:\n{s}"
+    );
+    assert!(s.contains("SANITIZER_TRAP"), "{s}");
+    assert!(s.contains("kv_export"), "{s}");
+    assert!(
+        s.contains("\"repro_verified\": true"),
+        "handle-graph ddmin reproducer must verify in Seatbelt:\n{s}"
+    );
+    assert!(repro_c.is_file(), "kv_repro.c must be emitted");
+
+    let rc_txt = fs::read_to_string(&repro_c).unwrap();
+    assert!(rc_txt.contains("kv_create") && rc_txt.contains("kv_put") && rc_txt.contains("kv_export"), "{rc_txt}");
+
+    // Independently compile and run the minimized multi-call handle-graph reproducer!
+    let rbin = root.join("kv_repro_bin");
+    let cc = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-O1",
+            "-g",
+            "-fsanitize=undefined,address",
+            "-fno-sanitize-recover=all",
+            repro_c.to_str().unwrap(),
+            src.to_str().unwrap(),
+            "-o",
+            rbin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "minimized handle-graph repro.c must compile cleanly:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let rr = Command::new(&rbin).output().unwrap();
+    assert!(
+        !rr.status.success(),
+        "compiled minimized handle-graph repro.c must reproduce the ASan crash!"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

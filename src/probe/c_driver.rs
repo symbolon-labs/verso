@@ -478,6 +478,17 @@ static size_t mutate_buf(const EvoBuf *corpus, size_t ccount, uint8_t *out, int 
 
         match pat {
             CSigPattern::SingleCStr => {
+                let has_out = sig.params.len() == 2;
+                let (out_decl, arg_p, arg_null, suffix_desc) = if has_out {
+                    let decl = match sig.params[1].ty {
+                        CType::I32OutPtr => "int32_t outv = 0; ",
+                        CType::SizeOutPtr => "size_t outv = 0; ",
+                        _ => "int outv = 0; ",
+                    };
+                    (decl, "p, &outv", "NULL, &outv", ", &out")
+                } else {
+                    ("", "p", "NULL", "")
+                };
                 if with_cov_evo {
                     s.push_str("        EvoBuf corpus[MAX_CORPUS]; size_t ccount = 0;\n");
                 }
@@ -487,16 +498,17 @@ static size_t mutate_buf(const EvoBuf *corpus, size_t ccount, uint8_t *out, int 
                              for (size_t i = 0; i < n_str; i++) {{\n\
                                  size_t l = strlen(B_STRS[i]);\n\
                                  char *p = alloc_exact_cstr((const uint8_t *)B_STRS[i], l);\n\
-                                 printf(\"CALL %zu {}(hex:\", call_id); print_hex((const uint8_t *)B_STRS[i], l); printf(\")\\n\");\n\
+                                 {out_decl}\n\
+                                 printf(\"CALL %zu {}(hex:\", call_id); print_hex((const uint8_t *)B_STRS[i], l); printf(\"{suffix_desc})\\n\");\n\
                                  {} {}\n\
                                  {} call_id++; free(p);\n\
                              }}\n\
-                             printf(\"CALL %zu {}(NULL)\\n\", call_id);\n\
+                             {{ {out_decl} printf(\"CALL %zu {}(NULL{suffix_desc})\\n\", call_id);\n\
                              {}\n\
-                             call_id++;\n",
+                             call_id++; }}\n",
                     sig.name,
                     if with_cov_evo { "g_new_edges = 0;" } else { "" },
-                    emit_c_call_and_ret(sig, "p", ""),
+                    emit_c_call_and_ret(sig, arg_p, ""),
                     if with_cov_evo {
                         "if (g_new_edges > 0 && ccount < MAX_CORPUS) {\n\
                                  size_t cl = l < MAX_BUF_LEN ? l : MAX_BUF_LEN;\n\
@@ -507,7 +519,7 @@ static size_t mutate_buf(const EvoBuf *corpus, size_t ccount, uint8_t *out, int 
                         String::new()
                     },
                     sig.name,
-                    emit_c_call_and_ret(sig, "NULL", ""),
+                    emit_c_call_and_ret(sig, arg_null, ""),
                 ));
 
                 // Mined dictionary strings
@@ -515,13 +527,14 @@ static size_t mutate_buf(const EvoBuf *corpus, size_t ccount, uint8_t *out, int 
                     "        for (size_t i = 1; i < N_DICT_STRS; i++) {{\n\
                                  size_t l = DICT_STRS[i].len;\n\
                                  char *p = alloc_exact_cstr(DICT_STRS[i].bytes, l);\n\
-                                 printf(\"CALL %zu {}(hex:\", call_id); print_hex(DICT_STRS[i].bytes, l); printf(\")\\n\");\n\
+                                 {out_decl}\n\
+                                 printf(\"CALL %zu {}(hex:\", call_id); print_hex(DICT_STRS[i].bytes, l); printf(\"{suffix_desc})\\n\");\n\
                                  {} {}\n\
                                  {} call_id++; free(p);\n\
                              }}\n",
                     sig.name,
                     if with_cov_evo { "g_new_edges = 0;" } else { "" },
-                    emit_c_call_and_ret(sig, "p", ""),
+                    emit_c_call_and_ret(sig, arg_p, ""),
                     if with_cov_evo {
                         "if (g_new_edges > 0 && ccount < MAX_CORPUS) { corpus[ccount].len = l; memcpy(corpus[ccount].data, DICT_STRS[i].bytes, l); ccount++; }"
                     } else {
@@ -539,9 +552,10 @@ static size_t mutate_buf(const EvoBuf *corpus, size_t ccount, uint8_t *out, int 
                                      if ((it & 255u) == 255u && (now_ms() - t0) > 220ULL) break;\n\
                                      size_t ml = mutate_buf(corpus, ccount, mut, 1);\n\
                                      char *p = alloc_exact_cstr(mut, ml);\n\
+                                     {out_decl}\n\
                                      ring_rec_str1(evo_id, \"{}\", mut, ml);\n\
                                      g_new_edges = 0;\n\
-                                     (void){}(p);\n\
+                                     (void){}({arg_p});\n\
                                      free(p);\n\
                                      if (g_new_edges > 0) {{\n\
                                          if (ccount < MAX_CORPUS) {{ corpus[ccount].len = ml; if (ml) memcpy(corpus[ccount].data, mut, ml); ccount++; }}\n\
@@ -558,13 +572,14 @@ static size_t mutate_buf(const EvoBuf *corpus, size_t ccount, uint8_t *out, int 
                         if let EvoInput::Str(bs) = ev {
                             s.push_str(&format!(
                                 "        {{ static const uint8_t eb[] = {}; size_t el = {}; char *p = alloc_exact_cstr(eb, el);\n\
-                                           printf(\"CALL %zu {}(hex:\", call_id); print_hex(eb, el); printf(\")\\n\");\n\
+                                           {out_decl}\n\
+                                           printf(\"CALL %zu {}(hex:\", call_id); print_hex(eb, el); printf(\"{suffix_desc})\\n\");\n\
                                            {}\n\
                                            call_id++; free(p); }}\n",
                                 c_hex_array(bs),
                                 bs.len(),
                                 sig.name,
-                                emit_c_call_and_ret(sig, "p", "")
+                                emit_c_call_and_ret(sig, arg_p, "")
                             ));
                         }
                     }

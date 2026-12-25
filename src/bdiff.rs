@@ -12,8 +12,9 @@ use crate::cage::{find_c_units_for_headers, is_c_header_rel, is_c_source_rel};
 use crate::git::{extract_head_tree, extract_staged_tree};
 use crate::json::Json;
 use crate::probe::{
-    parse_c_functions, parse_rust_functions, parse_rust_impls, run_c_probe_with_backend,
-    run_rust_probe_filtered, CcBackend, ProbeFinding, ProbeReport,
+    build_handle_graphs, mine_c_typedefs, parse_c_all_functions_with_typedefs, parse_c_functions,
+    parse_rust_functions, parse_rust_impls, run_c_probe_with_backend, run_rust_probe_filtered,
+    CcBackend, ProbeFinding, ProbeReport,
 };
 use crate::probe_py::run_python_probe;
 use crate::probe_zig::{parse_zig_functions, run_zig_probe};
@@ -425,30 +426,6 @@ pub fn run_bdiff_repo(
             let base_files: Vec<PathBuf> = changed_c.iter().map(|r| base_root.join(r)).collect();
             let cand_files: Vec<PathBuf> = changed_c.iter().map(|r| stage_cand.join(r)).collect();
 
-            let mut base_fns = BTreeSet::new();
-            for bf in &base_files {
-                if let Ok(src) = fs::read_to_string(bf) {
-                    for s in parse_c_functions(&src) {
-                        base_fns.insert(s.name);
-                    }
-                }
-            }
-            let mut cand_fns = BTreeSet::new();
-            for cf in &cand_files {
-                if let Ok(src) = fs::read_to_string(cf) {
-                    for s in parse_c_functions(&src) {
-                        cand_fns.insert(s.name);
-                    }
-                }
-            }
-            let common: BTreeSet<String> = base_fns.intersection(&cand_fns).cloned().collect();
-            if common.is_empty() {
-                return Err(format!(
-                    "no common probeable C functions found in modified files: {}",
-                    changed_c.join(", ")
-                ));
-            }
-
             let mut base_incs = extra_includes.to_vec();
             let mut cand_incs = extra_includes.to_vec();
             for sub in ["src", "include", "."] {
@@ -460,6 +437,35 @@ pub fn run_bdiff_repo(
                 if cp.is_dir() {
                     cand_incs.push(cp);
                 }
+            }
+
+            let collect_c_names = |files: &[PathBuf], incs: &[PathBuf]| -> BTreeSet<String> {
+                let mut set = BTreeSet::new();
+                let tmap = mine_c_typedefs(files, incs);
+                let mut all_sigs = Vec::new();
+                for f in files {
+                    if let Ok(src) = fs::read_to_string(f) {
+                        for s in parse_c_functions(&src) {
+                            set.insert(s.name);
+                        }
+                        all_sigs.extend(parse_c_all_functions_with_typedefs(&src, &tmap));
+                    }
+                }
+                for g in build_handle_graphs(&all_sigs) {
+                    for nm in g.all_function_names() {
+                        set.insert(nm);
+                    }
+                }
+                set
+            };
+            let base_fns = collect_c_names(&base_files, &base_incs);
+            let cand_fns = collect_c_names(&cand_files, &cand_incs);
+            let common: BTreeSet<String> = base_fns.intersection(&cand_fns).cloned().collect();
+            if common.is_empty() {
+                return Err(format!(
+                    "no common probeable C functions found in modified files: {}",
+                    changed_c.join(", ")
+                ));
             }
 
             let (base_res, cand_res) = std::thread::scope(|s| {

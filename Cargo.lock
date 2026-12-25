@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "verso-gate"
-version = "0.8.3"
+version = "0.9.0"

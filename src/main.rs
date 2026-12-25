@@ -1,4 +1,4 @@
-//! VERSO CLI v0.8.3: allowlist OS-sandboxed agent cage & builds (read/write/net/env), fail-closed 5-language synthesis, transactional rollback apply, HMAC-SHA256 receipts, stateful ddmin, bdiff & SARIF/HTML.
+//! VERSO CLI v0.9.0: C/C++ handle-graph lifecycle synthesis, allowlist OS-sandboxed agent cage & builds (read/write/net/env), fail-closed 5-language synthesis, transactional rollback apply, HMAC-SHA256 receipts, stateful ddmin, bdiff & SARIF/HTML.
 
 mod bdiff;
 mod cage;

@@ -1803,3 +1803,204 @@ void kv_destroy(KvStore *kv) {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn zero_flag_probe_auto_discovers_c_repo_skips_cli_main_and_includes_headers() {
+    let root = fresh_dir("zeroflag-c");
+    fs::create_dir_all(root.join("include")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("include/calc.h"),
+        "#include <stdint.h>\nint32_t safe_add(int32_t a, int32_t b);\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/calc.c"),
+        "#include \"calc.h\"\nint32_t safe_add(int32_t a, int32_t b) {\n    int64_t s = (int64_t)a + (int64_t)b;\n    if (s > INT32_MAX) return INT32_MAX;\n    if (s < INT32_MIN) return INT32_MIN;\n    return (int32_t)s;\n}\n",
+    )
+    .unwrap();
+    // CLI tool defining unconditional `main` — zero-flag auto-discovery MUST skip it!
+    fs::write(
+        root.join("src/cli_tool.c"),
+        "#include <stdio.h>\n#include \"calc.h\"\nint main(void) { printf(\"%d\\n\", safe_add(1, 2)); return 0; }\n",
+    )
+    .unwrap();
+
+    // Run `verso probe` with ZERO flags directly inside the repo directory!
+    let out = Command::new(VERSO_BIN)
+        .arg("probe")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "zero-flag `verso probe` in C repo must pass:\n{stdout}\n{stderr}"
+    );
+    assert!(stdout.contains("PROBE VERDICT: CLEAN"), "{stdout}");
+    assert!(stderr.contains("auto-discovered c/c++ targets"), "{stderr}");
+    assert!(!stderr.contains("cli_tool.c"), "must skip CLI main file:\n{stderr}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn zero_flag_probe_auto_discovers_rust_lifetimes_reexports_opaque_ret_and_utf8_panic() {
+    let root = fresh_dir("zeroflag-rs");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"zf_rust_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    // Private submodule re-exported via `pub use`, lifetime-only generics `<'a>`, `&'a str`,
+    // non-Debug opaque return type, and a real UTF-8 char-boundary panic on `(&str, usize)`!
+    fs::write(
+        root.join("src/lib.rs"),
+        "mod inner;\npub use inner::*;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/inner.rs"),
+        r#"
+pub struct OpaqueView<'a>(&'a str);
+
+pub fn make_view<'a>(s: &'a str) -> OpaqueView<'a> {
+    OpaqueView(s)
+}
+
+pub fn buggy_prefix<'a>(s: &'a str, max_bytes: usize) -> &'a str {
+    let n = max_bytes.min(s.len());
+    &s[..n]
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Positional directory: `verso probe <dir>` (zero flags!)
+    let out_bad = Command::new(VERSO_BIN)
+        .args(["probe", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let s_bad = String::from_utf8_lossy(&out_bad.stdout);
+    let e_bad = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(
+        !out_bad.status.success(),
+        "zero-flag Rust probe must catch UTF-8 char-boundary panic in buggy_prefix:\n{s_bad}\n{e_bad}"
+    );
+    assert!(s_bad.contains("RUST_PANIC") && s_bad.contains("buggy_prefix"), "{s_bad}");
+    assert!(s_bad.contains("make_view"), "non-Debug opaque return fn must compile and run:\n{s_bad}");
+
+    // 2. Fix buggy_prefix with floor_char_boundary-safe loop, then test positional `.rs` file directly!
+    fs::write(
+        root.join("src/inner.rs"),
+        r#"
+pub struct OpaqueView<'a>(&'a str);
+
+pub fn make_view<'a>(s: &'a str) -> OpaqueView<'a> {
+    OpaqueView(s)
+}
+
+pub fn buggy_prefix<'a>(s: &'a str, max_bytes: usize) -> &'a str {
+    let mut n = max_bytes.min(s.len());
+    while n > 0 && !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    &s[..n]
+}
+"#,
+    )
+    .unwrap();
+
+    let out_ok = Command::new(VERSO_BIN)
+        .args(["probe", root.join("src/inner.rs").to_str().unwrap()])
+        .output()
+        .unwrap();
+    let s_ok = String::from_utf8_lossy(&out_ok.stdout);
+    let e_ok = String::from_utf8_lossy(&out_ok.stderr);
+    assert!(
+        out_ok.status.success(),
+        "positional `verso probe src/inner.rs` (auto Cargo.toml walk-up) must pass:\n{s_ok}\n{e_ok}"
+    );
+    assert!(s_ok.contains("PROBE VERDICT: CLEAN"), "{s_ok}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn zero_flag_probe_auto_discovers_zig_inline_opaque_and_src_dst_oob() {
+    let root = fresh_dir("zeroflag-zig");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("build.zig"), "// marker for zero-flag zig discovery\n").unwrap();
+    fs::write(
+        root.join("src/codec.zig"),
+        r#"
+pub const Tok = struct { len: usize };
+
+pub inline fn parse_tok(s: []const u8) ?Tok {
+    if (s.len == 0) return null;
+    return .{ .len = s.len };
+}
+
+pub fn encode_into(src: []const u8, dst: []u8) ![]const u8 {
+    // BUG: forgets `if (dst.len < src.len) return error.NoSpaceLeft;` -> traps on short dst!
+    for (src, 0..) |b, i| {
+        dst[i] = b ^ 0x55;
+    }
+    return dst[0..src.len];
+}
+"#,
+    )
+    .unwrap();
+
+    let out_bad = Command::new(VERSO_BIN)
+        .args(["probe", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let s_bad = String::from_utf8_lossy(&out_bad.stdout);
+    let e_bad = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(
+        !out_bad.status.success(),
+        "zero-flag Zig probe must catch short-dst OOB trap in encode_into:\n{s_bad}\n{e_bad}"
+    );
+    assert!(s_bad.contains("encode_into"), "{s_bad}");
+    assert!(s_bad.contains("parse_tok"), "{s_bad}");
+
+    // Fix bounds check -> zero-flag `verso probe` inside dir must report CLEAN!
+    fs::write(
+        root.join("src/codec.zig"),
+        r#"
+pub const Tok = struct { len: usize };
+
+pub inline fn parse_tok(s: []const u8) ?Tok {
+    if (s.len == 0) return null;
+    return .{ .len = s.len };
+}
+
+pub fn encode_into(src: []const u8, dst: []u8) ![]const u8 {
+    if (dst.len < src.len) return error.NoSpaceLeft;
+    for (src, 0..) |b, i| {
+        dst[i] = b ^ 0x55;
+    }
+    return dst[0..src.len];
+}
+"#,
+    )
+    .unwrap();
+
+    let out_ok = Command::new(VERSO_BIN)
+        .arg("probe")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let s_ok = String::from_utf8_lossy(&out_ok.stdout);
+    let e_ok = String::from_utf8_lossy(&out_ok.stderr);
+    assert!(
+        out_ok.status.success(),
+        "fixed Zig repo must pass zero-flag `verso probe`:\n{s_ok}\n{e_ok}"
+    );
+    assert!(s_ok.contains("PROBE VERDICT: CLEAN"), "{s_ok}");
+
+    let _ = fs::remove_dir_all(&root);
+}

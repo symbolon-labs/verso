@@ -1,8 +1,9 @@
-//! VERSO CLI v0.9.0: C/C++ handle-graph lifecycle synthesis, allowlist OS-sandboxed agent cage & builds (read/write/net/env), fail-closed 5-language synthesis, transactional rollback apply, HMAC-SHA256 receipts, stateful ddmin, bdiff & SARIF/HTML.
+//! VERSO CLI v0.10.0: Zero-flag repo auto-discovery, C/C++ handle-graph lifecycle synthesis, upgraded Rust/Zig zero-test synthesis, allowlist OS-sandboxed agent cage & builds (read/write/net/env), transactional rollback apply, HMAC-SHA256 receipts, stateful ddmin, bdiff & SARIF/HTML.
 
 mod bdiff;
 mod cage;
 mod demo;
+mod discover;
 mod git;
 mod json;
 mod literals;
@@ -24,6 +25,9 @@ use bdiff::{
 };
 use cage::{format_cage_report, run_caged_agent, AgentIsolation};
 use demo::run_demo;
+use discover::{
+    discover_repo_targets, find_cargo_root_for_file, DiscoveredTarget, LangHint,
+};
 use git::{install_pre_commit_hook, uninstall_pre_commit_hook};
 use manifest::VersoManifest;
 use mcp::serve_stdio;
@@ -52,7 +56,7 @@ fn usage() {
          \tverso demo\n\
          \tverso selftest\n\
          \tverso init [--repo <dir>] [--kind <c|rust>] [--project <name>] [--out <verso.json>]\n\
-         \tverso probe (--files <f1> [f2 ...] [-I <inc> ...] [--cc <auto|clang|zig|dual>] [--repro <out.c>] | --repo <dir> --rust --files <rel...> [--target-dir <dir>]) [--sarif <out.sarif>] [--html <out.html>] [--json]\n\
+         \tverso probe [dir | file...] [--files <f1> [f2 ...] [-I <inc> ...] [--cc <auto|clang|zig|dual>] [--repro <out.c>]] [--repo <dir>] [--c|--rust|--zig|--python] [--target-dir <dir>] [--sarif <out.sarif>] [--html <out.html>] [--json]\n\
          \tverso bdiff (--old <old.c|cpp|py|zig> --new <new.c|cpp|py|zig> [-I <inc> ...] [--cc <auto|clang|zig|dual>] | --repo <dir> (--git | --staged | --overlay <dir> | --patch <file> | --candidate <dir>) [-I <inc> ...] [--target-dir <dir>]) [--html <out.html>] [--json]\n\
          \tverso run --repo <dir> --manifest <verso.json> [--probe] [--probe-strict] [--agent-net | --unsandboxed-agent] [--agent-read <dir> ...] [--agent-env <VAR> ...] [--apply] [--sign-key <path>] [--receipt <out.json>] [--sarif <out.sarif>] [--html <out.html>] [--target-dir <dir>] [--json] -- <cmd...>\n\
          \tverso check --repo <dir> --manifest <verso.json>\n\
@@ -306,7 +310,7 @@ fn main() -> ExitCode {
         "probe" => {
             let parsed = match parse_flags(
                 &args[2..],
-                &["--json", "--rust", "--python", "--zig"],
+                &["--json", "--c", "--rust", "--python", "--zig"],
                 &[
                     "--cc",
                     "--repo",
@@ -317,7 +321,7 @@ fn main() -> ExitCode {
                     "-I",
                 ],
                 true,
-                0,
+                16,
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -326,6 +330,7 @@ fn main() -> ExitCode {
                 }
             };
             let json_mode = parsed.has("--json");
+            let c_mode = parsed.has("--c");
             let rust_mode = parsed.has("--rust");
             let py_mode = parsed.has("--python");
             let zig_mode = parsed.has("--zig");
@@ -339,7 +344,7 @@ fn main() -> ExitCode {
                 },
                 None => CcBackend::Auto,
             };
-            let repo_arg = parsed.val("--repo");
+            let mut repo_arg = parsed.val("--repo");
             let repro_out = parsed.val("--repro");
             let sarif_out = parsed.val("--sarif");
             let html_out = parsed.val("--html");
@@ -349,72 +354,216 @@ fn main() -> ExitCode {
                 .into_iter()
                 .map(PathBuf::from)
                 .collect();
-            let files = parsed.files;
+            let mut files = parsed.files;
 
-            let is_py = py_mode
-                || files
-                    .iter()
-                    .any(|p| p.extension().and_then(|e| e.to_str()) == Some("py"));
-            let is_zig = zig_mode
-                || files
-                    .iter()
-                    .any(|p| p.extension().and_then(|e| e.to_str()) == Some("zig"));
-            let is_rs = rust_mode
-                || (repo_arg.is_some()
-                    && files
-                        .iter()
-                        .any(|p| p.extension().and_then(|e| e.to_str()) == Some("rs")));
-
-            let res = if is_py {
-                if files.is_empty() {
-                    eprintln!("error: verso probe requires --files <file.py ...>");
+            if !parsed.positionals.is_empty() {
+                if !files.is_empty() {
+                    eprintln!("error: cannot mix positional paths with --files");
                     return ExitCode::from(2);
                 }
-                run_python_probe(&files, None)
-            } else if is_zig {
-                if files.is_empty() {
-                    eprintln!("error: verso probe requires --files <file.zig ...>");
-                    return ExitCode::from(2);
-                }
-                run_zig_probe(&files, None)
-            } else if is_rs {
-                let Some(ref r) = repo_arg else {
-                    eprintln!("error: Rust probe requires --repo <dir>");
-                    return ExitCode::from(2);
-                };
-                if files.is_empty() {
-                    eprintln!("error: specify target Rust files via --files <src/foo.rs ...>");
-                    return ExitCode::from(2);
-                }
-                run_rust_probe(Path::new(r), &files, target_dir.as_deref())
-            } else {
-                if files.is_empty() {
-                    eprintln!("error: verso probe requires --files <file1.c|cpp|py|zig ...>");
-                    usage();
-                    return ExitCode::from(2);
-                }
-                if let Some(ref r) = repo_arg {
-                    for sdir in ["src", "include", "."] {
-                        let p = Path::new(r).join(sdir);
-                        if p.is_dir() {
-                            incs.push(p);
+                if parsed.positionals.len() == 1 && Path::new(&parsed.positionals[0]).is_dir() {
+                    if repo_arg.is_some() {
+                        eprintln!("error: cannot pass both --repo and a positional directory");
+                        return ExitCode::from(2);
+                    }
+                    repo_arg = Some(parsed.positionals[0].clone());
+                } else {
+                    for pos in &parsed.positionals {
+                        let pp = Path::new(pos);
+                        if !pp.exists() {
+                            eprintln!("error: path does not exist: {pos}");
+                            return ExitCode::from(2);
                         }
+                        if pp.is_dir() {
+                            eprintln!(
+                                "error: pass a single directory (`verso probe <dir>`) or file paths, not mixed dirs and files"
+                            );
+                            return ExitCode::from(2);
+                        }
+                        files.push(pp.to_path_buf());
                     }
                 }
-                for f in &files {
-                    if let Some(parent) = f.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            incs.push(parent.to_path_buf());
-                        }
-                    }
-                }
-                run_c_probe_with_backend(&files, &incs, None, cc_backend)
-            };
+            }
 
-            let fallback_uri = files
+            let lang_flags = usize::from(c_mode)
+                + usize::from(rust_mode)
+                + usize::from(py_mode)
+                + usize::from(zig_mode);
+            if lang_flags > 1 {
+                eprintln!("error: specify at most one of --c, --rust, --zig, or --python");
+                return ExitCode::from(2);
+            }
+
+            let mut fallback_uri = files
                 .first()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "target".into());
+
+            let res = if files.is_empty() {
+                let target_root = repo_arg
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let hint = if c_mode {
+                    LangHint::C
+                } else if rust_mode {
+                    LangHint::Rust
+                } else if zig_mode {
+                    LangHint::Zig
+                } else if py_mode {
+                    LangHint::Python
+                } else {
+                    LangHint::Auto
+                };
+                match discover_repo_targets(&target_root, hint) {
+                    Ok(DiscoveredTarget::Rust { repo, files: dfiles }) => {
+                        if let Some(first) = dfiles.first() {
+                            fallback_uri = first.to_string_lossy().into_owned();
+                        }
+                        if !json_mode {
+                            let names: Vec<String> = dfiles
+                                .iter()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect();
+                            eprintln!(
+                                "verso: auto-discovered rust targets in {}: {}",
+                                repo.display(),
+                                names.join(", ")
+                            );
+                        }
+                        run_rust_probe(&repo, &dfiles, target_dir.as_deref())
+                    }
+                    Ok(DiscoveredTarget::Zig { files: dfiles }) => {
+                        if let Some(first) = dfiles.first() {
+                            fallback_uri = first.to_string_lossy().into_owned();
+                        }
+                        if !json_mode {
+                            let names: Vec<String> = dfiles
+                                .iter()
+                                .map(|p| {
+                                    p.strip_prefix(&target_root)
+                                        .unwrap_or(p)
+                                        .to_string_lossy()
+                                        .into_owned()
+                                })
+                                .collect();
+                            eprintln!("verso: auto-discovered zig targets: {}", names.join(", "));
+                        }
+                        run_zig_probe(&dfiles, None)
+                    }
+                    Ok(DiscoveredTarget::C {
+                        files: dfiles,
+                        include_dirs,
+                    }) => {
+                        if let Some(first) = dfiles.first() {
+                            fallback_uri = first.to_string_lossy().into_owned();
+                        }
+                        for d in include_dirs {
+                            if !incs.contains(&d) {
+                                incs.push(d);
+                            }
+                        }
+                        if !json_mode {
+                            let names: Vec<String> = dfiles
+                                .iter()
+                                .map(|p| {
+                                    p.strip_prefix(&target_root)
+                                        .unwrap_or(p)
+                                        .to_string_lossy()
+                                        .into_owned()
+                                })
+                                .collect();
+                            eprintln!("verso: auto-discovered c/c++ targets: {}", names.join(", "));
+                        }
+                        run_c_probe_with_backend(&dfiles, &incs, None, cc_backend)
+                    }
+                    Ok(DiscoveredTarget::Python { files: dfiles }) => {
+                        if let Some(first) = dfiles.first() {
+                            fallback_uri = first.to_string_lossy().into_owned();
+                        }
+                        if !json_mode {
+                            let names: Vec<String> = dfiles
+                                .iter()
+                                .map(|p| {
+                                    p.strip_prefix(&target_root)
+                                        .unwrap_or(p)
+                                        .to_string_lossy()
+                                        .into_owned()
+                                })
+                                .collect();
+                            eprintln!(
+                                "verso: auto-discovered python targets: {}",
+                                names.join(", ")
+                            );
+                        }
+                        run_python_probe(&dfiles, None)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                let is_py = py_mode
+                    || files
+                        .iter()
+                        .any(|p| p.extension().and_then(|e| e.to_str()) == Some("py"));
+                let is_zig = zig_mode
+                    || files
+                        .iter()
+                        .any(|p| p.extension().and_then(|e| e.to_str()) == Some("zig"));
+                let is_rs = rust_mode
+                    || files
+                        .iter()
+                        .any(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"));
+
+                if is_py {
+                    run_python_probe(&files, None)
+                } else if is_zig {
+                    run_zig_probe(&files, None)
+                } else if is_rs {
+                    let resolved_repo = match repo_arg {
+                        Some(ref r) => Some(PathBuf::from(r)),
+                        None => find_cargo_root_for_file(&files[0]),
+                    };
+                    let Some(crate_root) = resolved_repo else {
+                        eprintln!(
+                            "error: Rust probe requires a Cargo.toml (pass --repo <dir>)"
+                        );
+                        return ExitCode::from(2);
+                    };
+                    let canon_root =
+                        fs::canonicalize(&crate_root).unwrap_or_else(|_| crate_root.clone());
+                    let rel_files: Vec<PathBuf> = files
+                        .iter()
+                        .map(|f| {
+                            if f.is_absolute() || repo_arg.is_none() {
+                                let cf = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+                                cf.strip_prefix(&canon_root)
+                                    .map(|p| p.to_path_buf())
+                                    .unwrap_or_else(|_| f.clone())
+                            } else {
+                                f.clone()
+                            }
+                        })
+                        .collect();
+                    run_rust_probe(&crate_root, &rel_files, target_dir.as_deref())
+                } else {
+                    if let Some(ref r) = repo_arg {
+                        for sdir in ["src", "include", "."] {
+                            let p = Path::new(r).join(sdir);
+                            if p.is_dir() {
+                                incs.push(p);
+                            }
+                        }
+                    }
+                    for f in &files {
+                        if let Some(parent) = f.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                incs.push(parent.to_path_buf());
+                            }
+                        }
+                    }
+                    run_c_probe_with_backend(&files, &incs, None, cc_backend)
+                }
+            };
 
             match res {
                 Ok(rep) => {

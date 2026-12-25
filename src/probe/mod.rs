@@ -30,6 +30,7 @@ pub use format::{format_probe_report, probe_to_json};
 pub use rust_probe::{
     parse_rust_functions, parse_rust_impls, run_rust_probe, run_rust_probe_filtered,
 };
+pub(crate) use rust_probe::resolve_rust_file_exports;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
@@ -128,6 +129,7 @@ pub struct RustFuncSig {
     pub module_path: String,
     pub name: String,
     pub params: Vec<RustParam>,
+    pub fallible: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

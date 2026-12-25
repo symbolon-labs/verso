@@ -49,12 +49,36 @@ pub enum ZigRetKind {
     Void,
     Scalar,
     Float,
+    ByteSlice,
+    Opaque,
     OptionalVoid,
     OptionalScalar,
     OptionalFloat,
+    OptionalByteSlice,
+    OptionalOpaque,
     ErrorUnionVoid,
     ErrorUnionScalar,
     ErrorUnionFloat,
+    ErrorUnionByteSlice,
+    ErrorUnionOpaque,
+}
+
+impl ZigRetKind {
+    fn is_fallible(&self) -> bool {
+        matches!(
+            self,
+            ZigRetKind::OptionalVoid
+                | ZigRetKind::OptionalScalar
+                | ZigRetKind::OptionalFloat
+                | ZigRetKind::OptionalByteSlice
+                | ZigRetKind::OptionalOpaque
+                | ZigRetKind::ErrorUnionVoid
+                | ZigRetKind::ErrorUnionScalar
+                | ZigRetKind::ErrorUnionFloat
+                | ZigRetKind::ErrorUnionByteSlice
+                | ZigRetKind::ErrorUnionOpaque
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -147,13 +171,39 @@ fn parse_zig_param_type(raw: &str) -> Option<ZigType> {
 }
 
 fn classify_zig_base_ret(raw: &str) -> Option<ZigRetKind> {
-    let t = raw.trim();
-    match t {
+    let t = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    match t.as_str() {
+        "" | "type" | "anytype" | "anyopaque" | "noreturn" => None,
         "void" => Some(ZigRetKind::Void),
         "f32" | "f64" => Some(ZigRetKind::Float),
         "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
         | "bool" => Some(ZigRetKind::Scalar),
-        _ => None,
+        "[]const u8" | "[]u8" => Some(ZigRetKind::ByteSlice),
+        other => {
+            if other.contains("comptime")
+                || other.contains("anytype")
+                || other.contains("fn (")
+                || other.contains("fn(")
+                || other.contains("struct")
+                || other.contains("enum")
+                || other.contains("union")
+                || other.contains('{')
+                || other.contains('}')
+                || other.contains(';')
+            {
+                return None;
+            }
+            // Accept concrete structs, slices, arrays, pointers, optionals-inside-error-unions
+            let ok_chars = other.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '_' | '.' | '[' | ']' | '*' | '?' | ':' | ' ' | '0'..='9')
+            });
+            if ok_chars && other.chars().any(|c| c.is_ascii_alphabetic()) {
+                Some(ZigRetKind::Opaque)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -164,6 +214,8 @@ fn parse_zig_ret_kind(raw: &str) -> Option<ZigRetKind> {
             ZigRetKind::Void => Some(ZigRetKind::ErrorUnionVoid),
             ZigRetKind::Scalar => Some(ZigRetKind::ErrorUnionScalar),
             ZigRetKind::Float => Some(ZigRetKind::ErrorUnionFloat),
+            ZigRetKind::ByteSlice => Some(ZigRetKind::ErrorUnionByteSlice),
+            ZigRetKind::Opaque => Some(ZigRetKind::ErrorUnionOpaque),
             _ => None,
         };
     }
@@ -172,6 +224,8 @@ fn parse_zig_ret_kind(raw: &str) -> Option<ZigRetKind> {
             ZigRetKind::Void => Some(ZigRetKind::OptionalVoid),
             ZigRetKind::Scalar => Some(ZigRetKind::OptionalScalar),
             ZigRetKind::Float => Some(ZigRetKind::OptionalFloat),
+            ZigRetKind::ByteSlice => Some(ZigRetKind::OptionalByteSlice),
+            ZigRetKind::Opaque => Some(ZigRetKind::OptionalOpaque),
             _ => None,
         };
     }
@@ -219,6 +273,33 @@ fn zig_type_str(ty: &ZigType) -> &'static str {
     }
 }
 
+/// Find the byte offset of the function body `{` in a Zig function header, skipping any
+/// inline error set `error{Foo, Bar}!Ret` appearing in the return type.
+fn find_zig_body_brace(header: &str) -> Option<usize> {
+    let close_paren = header.rfind(')')?;
+    let bytes = header.as_bytes();
+    let mut i = close_paren + 1;
+    let mut err_brace_depth = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let before = header[close_paren + 1..i].trim_end();
+            if before.ends_with("error") {
+                err_brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            if err_brace_depth == 0 {
+                return Some(i);
+            }
+            err_brace_depth += 1;
+        } else if bytes[i] == b'}' && err_brace_depth > 0 {
+            err_brace_depth -= 1;
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Parse top-level `pub fn` / `export fn` signatures from Zig source text.
 pub fn parse_zig_functions(src: &str, mod_idx: usize) -> Vec<ZigFuncSig> {
     let clean = strip_zig_line_comments(src);
@@ -232,17 +313,21 @@ pub fn parse_zig_functions(src: &str, mod_idx: usize) -> Vec<ZigFuncSig> {
         let trimmed = line.trim();
         if brace_depth == 0
             && (trimmed.starts_with("pub fn ")
+                || trimmed.starts_with("pub inline fn ")
                 || trimmed.starts_with("export fn ")
                 || trimmed.starts_with("pub export fn "))
         {
             let mut header = trimmed.to_string();
             let mut j = i;
-            while !header.contains('{') && !header.contains(';') && j + 1 < lines.len() {
+            while find_zig_body_brace(&header).is_none()
+                && !header.contains(';')
+                && j + 1 < lines.len()
+            {
                 j += 1;
                 header.push(' ');
                 header.push_str(lines[j].trim());
             }
-            if let Some(brace_pos) = header.find('{') {
+            if let Some(brace_pos) = find_zig_body_brace(&header) {
                 let sig_part = header[..brace_pos].trim();
                 if let Some(sig) = parse_zig_fn_header(sig_part, mod_idx) {
                     sigs.push(sig);
@@ -275,6 +360,7 @@ pub fn parse_zig_functions(src: &str, mod_idx: usize) -> Vec<ZigFuncSig> {
 fn parse_zig_fn_header(header: &str, mod_idx: usize) -> Option<ZigFuncSig> {
     let rest = header
         .strip_prefix("pub export fn ")
+        .or_else(|| header.strip_prefix("pub inline fn "))
         .or_else(|| header.strip_prefix("pub fn "))
         .or_else(|| header.strip_prefix("export fn "))?
         .trim();
@@ -316,7 +402,13 @@ fn parse_zig_fn_header(header: &str, mod_idx: usize) -> Option<ZigFuncSig> {
     let all_scalar = params.iter().all(|p| is_zig_scalar(&p.ty));
     let slice_ok = match params.as_slice() {
         [a] if matches!(a.ty, ZigType::ByteSlice | ZigType::ByteMutSlice) => true,
-        [a, b] if a.ty == ZigType::ByteSlice && b.ty == ZigType::ByteSlice => true,
+        [a, b]
+            if matches!(a.ty, ZigType::ByteSlice | ZigType::ByteMutSlice)
+                && matches!(b.ty, ZigType::ByteSlice | ZigType::ByteMutSlice)
+                && !(a.ty == ZigType::ByteMutSlice && b.ty == ZigType::ByteMutSlice) =>
+        {
+            true
+        }
         [a] if a.ty == ZigType::F32Slice || a.ty == ZigType::F32MutSlice => true,
         [a, b]
             if matches!(a.ty, ZigType::F32Slice | ZigType::F32MutSlice)
@@ -327,6 +419,12 @@ fn parse_zig_fn_header(header: &str, mod_idx: usize) -> Option<ZigFuncSig> {
         [a, b]
             if matches!(a.ty, ZigType::ByteSlice | ZigType::ByteMutSlice)
                 && is_zig_scalar(&b.ty) =>
+        {
+            true
+        }
+        [a, b]
+            if is_zig_scalar(&a.ty)
+                && matches!(b.ty, ZigType::ByteSlice | ZigType::ByteMutSlice) =>
         {
             true
         }
@@ -509,9 +607,33 @@ fn emit_zig_ret_print(ret: &ZigRetKind, call_expr: &str) -> String {
              \x20       const rs = if (std.math.isNan(r)) \"NAN\" else if (std.math.isInf(r)) \"INF\" else (std.fmt.bufPrint(&rb, \"{{d:.6}}\", .{{r}}) catch \"?\");\n\
              \x20       emitRet(cid, rs);\n"
         ),
-        ZigRetKind::OptionalVoid => format!(
+        ZigRetKind::ByteSlice => format!(
+            "        const r = {call_expr};\n\
+             \x20       var h: u64 = 14695981039346656037;\n\
+             \x20       for (r) |bb| {{ h ^= bb; h *%= 1099511628211; }}\n\
+             \x20       var rb: [96]u8 = undefined;\n\
+             \x20       const rs = std.fmt.bufPrint(&rb, \"bytes({{}},{{x}})\", .{{ r.len, h }}) catch \"bytes\";\n\
+             \x20       emitRet(cid, rs);\n"
+        ),
+        ZigRetKind::Opaque => format!(
+            "        _ = {call_expr};\n\
+             \x20       emitRet(cid, \"ok\");\n"
+        ),
+        ZigRetKind::OptionalVoid | ZigRetKind::OptionalOpaque => format!(
             "        const r = {call_expr};\n\
              \x20       emitRet(cid, if (r == null) \"null\" else \"some\");\n"
+        ),
+        ZigRetKind::OptionalByteSlice => format!(
+            "        const r = {call_expr};\n\
+             \x20       if (r) |sl| {{\n\
+             \x20           var h: u64 = 14695981039346656037;\n\
+             \x20           for (sl) |bb| {{ h ^= bb; h *%= 1099511628211; }}\n\
+             \x20           var rb: [96]u8 = undefined;\n\
+             \x20           const rs = std.fmt.bufPrint(&rb, \"bytes({{}},{{x}})\", .{{ sl.len, h }}) catch \"bytes\";\n\
+             \x20           emitRet(cid, rs);\n\
+             \x20       }} else {{\n\
+             \x20           emitRet(cid, \"null\");\n\
+             \x20       }}\n"
         ),
         ZigRetKind::OptionalScalar => format!(
             "        const r = {call_expr};\n\
@@ -525,9 +647,22 @@ fn emit_zig_ret_print(ret: &ZigRetKind, call_expr: &str) -> String {
              \x20       const rs = if (r) |v| (if (std.math.isNan(v)) \"NAN\" else if (std.math.isInf(v)) \"INF\" else (std.fmt.bufPrint(&rb, \"{{d:.6}}\", .{{v}}) catch \"?\")) else \"null\";\n\
              \x20       emitRet(cid, rs);\n"
         ),
-        ZigRetKind::ErrorUnionVoid => format!(
+        ZigRetKind::ErrorUnionVoid | ZigRetKind::ErrorUnionOpaque => format!(
             "        if ({call_expr}) |_| {{\n\
              \x20           emitRet(cid, \"ok\");\n\
+             \x20       }} else |err| {{\n\
+             \x20           var rb: [96]u8 = undefined;\n\
+             \x20           const rs = std.fmt.bufPrint(&rb, \"ERR({{s}})\", .{{@errorName(err)}}) catch \"ERR\";\n\
+             \x20           emitRet(cid, rs);\n\
+             \x20       }}\n"
+        ),
+        ZigRetKind::ErrorUnionByteSlice => format!(
+            "        if ({call_expr}) |sl| {{\n\
+             \x20           var h: u64 = 14695981039346656037;\n\
+             \x20           for (sl) |bb| {{ h ^= bb; h *%= 1099511628211; }}\n\
+             \x20           var rb: [96]u8 = undefined;\n\
+             \x20           const rs = std.fmt.bufPrint(&rb, \"bytes({{}},{{x}})\", .{{ sl.len, h }}) catch \"bytes\";\n\
+             \x20           emitRet(cid, rs);\n\
              \x20       }} else |err| {{\n\
              \x20           var rb: [96]u8 = undefined;\n\
              \x20           const rs = std.fmt.bufPrint(&rb, \"ERR({{s}})\", .{{@errorName(err)}}) catch \"ERR\";\n\
@@ -793,17 +928,95 @@ fn synthesize_zig_driver(
                 }
                 [a, b] if a.ty == ZigType::ByteSlice && b.ty == ZigType::ByteSlice => {
                     code.push_str(&format!(
-                        "    for (BYTE_CORPUS, 0..) |b0, i0| {{\n\
-                         \x20       for (BYTE_CORPUS, 0..) |b1, i1| {{\n\
+                        "    for (BYTE_CORPUS, 0..) |b0, idx0| {{\n\
+                         \x20       for (BYTE_CORPUS, 0..) |b1, idx1| {{\n\
                          \x20           cid += 1;\n\
                          \x20           var db: [256]u8 = undefined;\n\
-                         \x20           const ds = std.fmt.bufPrint(&db, \"{name}(s#{{}},s#{{}})\", .{{ i0, i1 }}) catch \"{name}(?)\";\n\
+                         \x20           const ds = std.fmt.bufPrint(&db, \"{name}(s#{{}},s#{{}})\", .{{ idx0, idx1 }}) catch \"{name}(?)\";\n\
                          \x20           emitCall(cid, ds);\n",
                         name = sig.name
                     ));
                     for line in emit_zig_ret_print(&sig.ret, &format!("{target_fn}(b0, b1)")).lines()
                     {
                         code.push_str(&format!("            {}\n", line.trim_start()));
+                    }
+                    code.push_str("        }\n    }\n");
+                }
+                [a, b]
+                    if (a.ty == ZigType::ByteSlice && b.ty == ZigType::ByteMutSlice)
+                        || (a.ty == ZigType::ByteMutSlice && b.ty == ZigType::ByteSlice) =>
+                {
+                    let src_first = a.ty == ZigType::ByteSlice;
+                    let dlen_arr = if sig.ret.is_fallible() {
+                        "&[_]usize{ 0, 1, 4, 16, 64, 256 }"
+                    } else {
+                        "&[_]usize{ 512 }"
+                    };
+                    let call_expr = if src_first {
+                        format!("{target_fn}(bs, dst_sl)")
+                    } else {
+                        format!("{target_fn}(dst_sl, bs)")
+                    };
+                    code.push_str(&format!(
+                        "    const dlen_grid = {dlen_arr};\n\
+                         \x20   for (BYTE_CORPUS, 0..) |bs, bi| {{\n\
+                         \x20       for (dlen_grid) |dlen| {{\n\
+                         \x20           cid += 1;\n\
+                         \x20           var dst_buf: [512]u8 = @splat(0);\n\
+                         \x20           const dst_sl = dst_buf[0..dlen];\n\
+                         \x20           var db: [256]u8 = undefined;\n\
+                         \x20           const ds = std.fmt.bufPrint(&db, \"{name}(s#{{}},dst={{}})\", .{{ bi, dlen }}) catch \"{name}(?)\";\n\
+                         \x20           emitCall(cid, ds);\n",
+                        name = sig.name
+                    ));
+                    for line in emit_zig_ret_print(&sig.ret, &call_expr).lines() {
+                        code.push_str(&format!("            {}\n", line.trim_start()));
+                    }
+                    code.push_str("        }\n    }\n");
+                }
+                [a, b]
+                    if is_zig_scalar(&a.ty)
+                        && matches!(b.ty, ZigType::ByteSlice | ZigType::ByteMutSlice) =>
+                {
+                    let is_mut = b.ty == ZigType::ByteMutSlice;
+                    let mut sg = zig_boundary_values(&a.ty, dict);
+                    sg.truncate(8);
+                    let tn = zig_type_str(&a.ty);
+                    code.push_str(&format!("    const sg = [_]{tn}{{ {} }};\n", sg.join(", ")));
+                    if is_mut {
+                        code.push_str(&format!(
+                            "    for (sg) |sv| {{\n\
+                             \x20       for (BYTE_CORPUS, 0..) |bs, bi| {{\n\
+                             \x20           cid += 1;\n\
+                             \x20           var mbuf: [64]u8 = undefined;\n\
+                             \x20           const n = @min(bs.len, mbuf.len);\n\
+                             \x20           @memcpy(mbuf[0..n], bs[0..n]);\n\
+                             \x20           const arg_sl = mbuf[0..n];\n\
+                             \x20           var db: [256]u8 = undefined;\n\
+                             \x20           const ds = std.fmt.bufPrint(&db, \"{name}({{}},s#{{}})\", .{{ sv, bi }}) catch \"{name}(?)\";\n\
+                             \x20           emitCall(cid, ds);\n",
+                            name = sig.name
+                        ));
+                        for line in
+                            emit_zig_ret_print(&sig.ret, &format!("{target_fn}(sv, arg_sl)")).lines()
+                        {
+                            code.push_str(&format!("            {}\n", line.trim_start()));
+                        }
+                    } else {
+                        code.push_str(&format!(
+                            "    for (sg) |sv| {{\n\
+                             \x20       for (BYTE_CORPUS, 0..) |bs, bi| {{\n\
+                             \x20           cid += 1;\n\
+                             \x20           var db: [256]u8 = undefined;\n\
+                             \x20           const ds = std.fmt.bufPrint(&db, \"{name}({{}},s#{{}})\", .{{ sv, bi }}) catch \"{name}(?)\";\n\
+                             \x20           emitCall(cid, ds);\n",
+                            name = sig.name
+                        ));
+                        for line in
+                            emit_zig_ret_print(&sig.ret, &format!("{target_fn}(sv, bs)")).lines()
+                        {
+                            code.push_str(&format!("            {}\n", line.trim_start()));
+                        }
                     }
                     code.push_str("        }\n    }\n");
                 }
@@ -888,8 +1101,8 @@ fn synthesize_zig_driver(
                          \x20       &[_]f32{ 1.0, -1.0, 2.0, -2.0 },\n\
                          \x20       &[_]f32{ 1e20, -1e20, 1e20, 1e-20 },\n\
                          \x20   };\n\
-                         \x20   for (f_cases, 0..) |f0, i0| {\n\
-                         \x20       for (f_cases, 0..) |f1, i1| {\n\
+                         \x20   for (f_cases, 0..) |f0, idx0| {\n\
+                         \x20       for (f_cases, 0..) |f1, idx1| {\n\
                          \x20           cid += 1;\n\
                          \x20           var m0: [16]f32 = undefined;\n\
                          \x20           var m1: [16]f32 = undefined;\n\
@@ -900,7 +1113,7 @@ fn synthesize_zig_driver(
                     );
                     code.push_str(&format!(
                         "            var db: [256]u8 = undefined;\n\
-                         \x20           const ds = std.fmt.bufPrint(&db, \"{name}(f32#{{}},f32#{{}})\", .{{ i0, i1 }}) catch \"{name}(?)\";\n\
+                         \x20           const ds = std.fmt.bufPrint(&db, \"{name}(f32#{{}},f32#{{}})\", .{{ idx0, idx1 }}) catch \"{name}(?)\";\n\
                          \x20           emitCall(cid, ds);\n",
                         name = sig.name
                     ));
@@ -936,6 +1149,22 @@ fn synthesize_zig_driver(
          }\n",
     );
     code
+}
+
+fn find_zig_package_root(zig_files: &[PathBuf]) -> Option<(PathBuf, bool)> {
+    let first = zig_files.first()?;
+    let canon = fs::canonicalize(first).unwrap_or_else(|_| first.clone());
+    let mut walk = canon.parent();
+    for _ in 0..5 {
+        if let Some(d) = walk {
+            if d.join("build.zig").is_file() {
+                return Some((d.to_path_buf(), true));
+            }
+            walk = d.parent();
+        }
+    }
+    let parent = canon.parent()?;
+    Some((parent.to_path_buf(), false))
 }
 
 /// Run zero-test Zig differential (`ReleaseSafe` vs `ReleaseFast`) probe inside the OS deny-default sandbox.
@@ -981,31 +1210,61 @@ pub fn run_zig_probe(
     fs::create_dir_all(&td).map_err(|e| e.to_string())?;
 
     let res = (|| -> Result<ProbeReport, String> {
-        // Stage target .zig files (plus sibling .zig files so relative @import("foo.zig") works)
-        let mut mod_names = Vec::new();
-        let mut copied_dirs = BTreeSet::new();
-        for (idx, zf) in zig_files.iter().enumerate() {
-            if let Some(parent) = zf.parent() {
-                if parent.is_dir() && copied_dirs.insert(parent.to_path_buf()) {
-                    if let Ok(rd) = fs::read_dir(parent) {
-                        for ent in rd.flatten() {
-                            let p = ent.path();
-                            if p.is_file()
-                                && p.extension().and_then(|e| e.to_str()) == Some("zig")
-                            {
-                                if let Some(fname) = p.file_name() {
-                                    let dst = td.join(fname);
-                                    if !dst.exists() {
-                                        let _ = fs::copy(&p, &dst);
-                                    }
-                                }
-                            }
-                        }
+        // Stage target .zig files preserving package-relative layout so relative `@import("../foo.zig")`
+        // resolves cleanly inside the module root.
+        fn copy_zig_tree(src: &std::path::Path, dst: &std::path::Path, depth: usize, max_depth: usize) {
+            if depth > max_depth {
+                return;
+            }
+            let Ok(rd) = fs::read_dir(src) else { return };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if fname.starts_with('.')
+                    || matches!(fname, "zig-out" | "zig-cache" | "target" | "node_modules")
+                {
+                    continue;
+                }
+                if p.is_dir() && depth < max_depth {
+                    let sub_dst = dst.join(fname);
+                    let _ = fs::create_dir_all(&sub_dst);
+                    copy_zig_tree(&p, &sub_dst, depth + 1, max_depth);
+                } else if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("zig") {
+                    let target = dst.join(fname);
+                    if !target.exists() {
+                        let _ = fs::copy(&p, &target);
                     }
                 }
             }
+        }
+        let mut mod_names = Vec::new();
+        let pkg_info = find_zig_package_root(zig_files);
+        let pkg_dst = td.join("pkg");
+        if let Some((ref root, has_build_zig)) = pkg_info {
+            let _ = fs::create_dir_all(&pkg_dst);
+            copy_zig_tree(root, &pkg_dst, 0, if has_build_zig { 5 } else { 0 });
+        }
+        for (idx, zf) in zig_files.iter().enumerate() {
+            let canon_zf = fs::canonicalize(zf).unwrap_or_else(|_| zf.clone());
+            if let Some((ref root, _)) = pkg_info {
+                if let Ok(rel) = canon_zf.strip_prefix(root) {
+                    let staged_rel = PathBuf::from("pkg").join(rel);
+                    let staged_abs = td.join(&staged_rel);
+                    if !staged_abs.exists() {
+                        if let Some(p) = staged_abs.parent() {
+                            let _ = fs::create_dir_all(p);
+                        }
+                        fs::copy(&canon_zf, &staged_abs)
+                            .map_err(|e| format!("failed to stage {}: {e}", zf.display()))?;
+                    }
+                    mod_names.push(staged_rel.to_string_lossy().replace('\\', "/"));
+                    continue;
+                }
+            }
             let staged_name = format!("verso_target_{idx}.zig");
-            fs::copy(zf, td.join(&staged_name))
+            fs::copy(&canon_zf, td.join(&staged_name))
                 .map_err(|e| format!("failed to stage {}: {e}", zf.display()))?;
             mod_names.push(staged_name);
         }
@@ -1309,5 +1568,36 @@ pub fn zero_in_place(buf: []u8) usize {
         let names: Vec<&str> = sigs.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["has_brace", "zero_in_place"]);
         assert_eq!(sigs[1].params[0].ty, ZigType::ByteMutSlice);
+    }
+
+    #[test]
+    fn zig_parser_handles_inline_opaque_slice_returns_and_src_dst_pairs() {
+        let src = r#"
+pub const Tok = struct { len: usize };
+pub inline fn trim_bytes(s: []const u8) []const u8 {
+    return s;
+}
+pub fn parse_tok(s: []const u8) ?Tok {
+    if (s.len == 0) return null;
+    return .{ .len = s.len };
+}
+pub fn copy_into(src: []const u8, dst: []u8) ![]const u8 {
+    if (dst.len < src.len) return error.NoSpaceLeft;
+    @memcpy(dst[0..src.len], src);
+    return dst[0..src.len];
+}
+pub fn rune_len(s: []const u8) error{InvalidUtf8}!usize {
+    return s.len;
+}
+"#;
+        let sigs = parse_zig_functions(src, 0);
+        let names: Vec<&str> = sigs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["trim_bytes", "parse_tok", "copy_into", "rune_len"]);
+        assert_eq!(sigs[0].ret, ZigRetKind::ByteSlice);
+        assert_eq!(sigs[1].ret, ZigRetKind::OptionalOpaque);
+        assert_eq!(sigs[2].ret, ZigRetKind::ErrorUnionByteSlice);
+        assert_eq!(sigs[2].params[0].ty, ZigType::ByteSlice);
+        assert_eq!(sigs[2].params[1].ty, ZigType::ByteMutSlice);
+        assert_eq!(sigs[3].ret, ZigRetKind::ErrorUnionScalar);
     }
 }

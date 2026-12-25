@@ -101,7 +101,7 @@ int main(void) {
 
         println!("========================================================================");
         println!(
-            "VERSO v{} LIVE DEMO — Allowlist OS agent cage & builds, fail-closed synthesis, transactional apply, HMAC receipts",
+            "VERSO v{} LIVE DEMO: Allowlist OS agent cage & builds, fail-closed synthesis, transactional apply, HMAC receipts",
             env!("CARGO_PKG_VERSION")
         );
         println!("========================================================================\n");

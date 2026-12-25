@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hermetic cross-compilation of static Linux `verso` binaries from macOS (or Linux)
-# using Zig's bundled musl libc + LLD linker (`zig cc`) — zero Docker, zero cargo-zigbuild.
+# using Zig's bundled musl libc + LLD linker (`zig cc`), with zero Docker and zero cargo-zigbuild.
 #
 # Usage:
 #   ./scripts/cross_linux.sh                  # builds x86_64-unknown-linux-musl

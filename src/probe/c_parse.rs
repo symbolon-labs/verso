@@ -719,11 +719,11 @@ fn try_parse_c_header(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CSigPattern {
     SingleCStr,      // (const char *s)
-    MutCStr,         // (char *s) — in-place string normalizer/unescape/trim
+    MutCStr,         // (char *s): in-place string normalizer/unescape/trim
     DualCStr,        // (const char *a, const char *b[, int *out])
     SingleBufLen,    // (const uint8_t*|const char*|const void*, len_t[, out_ptr])
-    MutBufLen,       // (uint8_t*|char*|void*, len_t) — in-place buffer transform
-    BufLenScalar,    // (const uint8_t*|const char*|const void*, len_t, scalar) — hash/seed/flags
+    MutBufLen,       // (uint8_t*|char*|void*, len_t): in-place buffer transform
+    BufLenScalar,    // (const uint8_t*|const char*|const void*, len_t, scalar): hash/seed/flags
     DualBufLen,      // (const uint8_t*|const char*|const void*, ..., len_t)
     DualBufTwoLens,  // (const buf a, len_t alen, const buf b, len_t blen)
     DstCapSrcLen,    // (mut_buf dst, len_t cap, const_buf src[, len_t slen])

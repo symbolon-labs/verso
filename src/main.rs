@@ -46,7 +46,7 @@ use std::process::ExitCode;
 fn usage() {
     let ver = env!("CARGO_PKG_VERSION");
     eprintln!(
-        "verso {ver} — Host-owned OS-sandboxed verification gate, fail-closed 5-language synthesis, transactional apply & HMAC receipts (Symbolon Labs)\n\
+        "verso {ver}: Host-owned OS-sandboxed verification gate, fail-closed 5-language synthesis, transactional apply & HMAC receipts (Symbolon Labs)\n\
          \n\
          USAGE:\n\
          \tverso demo\n\

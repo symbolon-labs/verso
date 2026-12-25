@@ -42,7 +42,7 @@ impl AgentIsolation {
     }
 }
 
-/// Explicit per-language probe verdict — never collapses errors or unsupported inputs into PASS.
+/// Explicit per-language probe verdict; never collapses errors or unsupported inputs into PASS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeStatus {
     Pass,

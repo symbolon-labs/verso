@@ -1426,6 +1426,15 @@ pub fn verify_receipt_with_key(
         summary.push("manifest=OK".into());
     }
 
+    let verdict = obj
+        .get("verdict")
+        .and_then(|v| v.as_str())
+        .unwrap_or("UNKNOWN");
+    let applied = obj
+        .get("applied")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
     if let Some(rp) = repo_path {
         let tree = snapshot_tree(rp, &ignore_dirs)?;
         let actual = tree_digest(&tree);
@@ -1437,9 +1446,26 @@ pub fn verify_receipt_with_key(
             .get("candidate_tree_sha256")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if actual == cand_h {
+        let diff_changed = !base_h.is_empty() && !cand_h.is_empty() && base_h != cand_h;
+        if actual == cand_h && actual == base_h {
+            summary.push(if applied {
+                "repo=MATCHES_CANDIDATE_APPLIED".into()
+            } else {
+                "repo=MATCHES_BASE_UNAPPLIED".into()
+            });
+        } else if actual == cand_h {
+            if verdict != "ACCEPT" && diff_changed {
+                return Err(format!(
+                    "REJECTED_CANDIDATE_APPLIED: receipt verdict is {verdict}, yet live repo matches rejected candidate_tree_sha256 ({cand_h})"
+                ));
+            }
             summary.push("repo=MATCHES_CANDIDATE_APPLIED".into());
         } else if actual == base_h {
+            if applied && diff_changed {
+                return Err(format!(
+                    "APPLIED_STATE_MISMATCH: receipt claims applied=true ({cand_h}), yet live repo matches unapplied base_tree_sha256 ({base_h})"
+                ));
+            }
             summary.push("repo=MATCHES_BASE_UNAPPLIED".into());
         } else {
             return Err(format!(
@@ -1448,10 +1474,6 @@ pub fn verify_receipt_with_key(
         }
     }
 
-    let verdict = obj
-        .get("verdict")
-        .and_then(|v| v.as_str())
-        .unwrap_or("UNKNOWN");
     summary.push(format!("verdict={verdict}"));
     Ok(summary.join(" | "))
 }

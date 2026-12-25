@@ -1406,3 +1406,126 @@ pub fn main() {}
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn adversarial_verify_receipt_binds_diff_and_rejects_post_run_drift() {
+    let root = tmp_dir("receipt_diff_binding");
+    let (repo, manifest) = setup_c_repo(&root);
+    let key_file = root.join("verso.key");
+    fs::write(&key_file, "diff-binding-test-hmac-key-v090\n").unwrap();
+    let orig_src = fs::read_to_string(repo.join("src/math.c")).unwrap();
+
+    // 1. Accepted & applied patch: valid immediately after apply
+    let good_ov = root.join("good_ov");
+    fs::create_dir_all(good_ov.join("src")).unwrap();
+    let good_src = "#include \"math.h\"\nint32_t safe_ceil(int32_t a, int32_t b) {\n    if (a < 0 || b <= 0) return -1;\n    if (a == 0) return 0;\n    return (int32_t)(((int64_t)a + (int64_t)b - 1) / (int64_t)b);\n}\n";
+    fs::write(good_ov.join("src/math.c"), good_src).unwrap();
+    let accept_rec = root.join("accept.json");
+    let (c_acc, out_acc, err_acc) = run_verso(&[
+        "check",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--overlay",
+        good_ov.to_str().unwrap(),
+        "--sign-key",
+        key_file.to_str().unwrap(),
+        "--receipt",
+        accept_rec.to_str().unwrap(),
+        "--apply",
+    ]);
+    assert_eq!(c_acc, 0, "valid patch should apply:\n{out_acc}\n{err_acc}");
+
+    let (c_v0, out_v0, err_v0) = run_verso(&[
+        "verify-receipt",
+        accept_rec.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--sign-key",
+        key_file.to_str().unwrap(),
+    ]);
+    assert_eq!(c_v0, 0, "fresh applied receipt must verify:\n{out_v0}\n{err_v0}");
+    assert!(out_v0.contains("repo=MATCHES_CANDIDATE_APPLIED"), "{out_v0}");
+
+    // Attack A: Mutate a single byte of the applied patch after gating
+    fs::write(repo.join("src/math.c"), format!("{good_src} ")).unwrap();
+    let (c_drift, _, err_drift) = run_verso(&[
+        "verify-receipt",
+        accept_rec.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--sign-key",
+        key_file.to_str().unwrap(),
+    ]);
+    assert_ne!(c_drift, 0, "post-run 1-byte mutation MUST fail verification");
+    assert!(err_drift.contains("REPO_TREE_MISMATCH"), "{err_drift}");
+
+    // Attack B: Revert repo back to base_tree_sha256 while receipt claims applied=true
+    fs::write(repo.join("src/math.c"), &orig_src).unwrap();
+    let (c_rev, _, err_rev) = run_verso(&[
+        "verify-receipt",
+        accept_rec.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--sign-key",
+        key_file.to_str().unwrap(),
+    ]);
+    assert_ne!(c_rev, 0, "reverted repo with applied=true receipt MUST fail verification");
+    assert!(err_rev.contains("APPLIED_STATE_MISMATCH"), "{err_rev}");
+
+    // Attack C: Rejected patch manually applied to live repo MUST fail verification
+    let bad_ov = root.join("bad_ov");
+    fs::create_dir_all(bad_ov.join("src")).unwrap();
+    let bad_src = "#include \"math.h\"\nint32_t safe_ceil(int32_t a, int32_t b) {\n    (void)a; (void)b;\n    return 999;\n}\n";
+    fs::write(bad_ov.join("src/math.c"), bad_src).unwrap();
+    let reject_rec = root.join("reject.json");
+    let (c_rej, _, _) = run_verso(&[
+        "check",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--overlay",
+        bad_ov.to_str().unwrap(),
+        "--sign-key",
+        key_file.to_str().unwrap(),
+        "--receipt",
+        reject_rec.to_str().unwrap(),
+    ]);
+    assert_ne!(c_rej, 0, "overflow patch must be rejected");
+    // Unapplied base repo verifies cleanly against the REJECT receipt
+    let (c_rej_ok, out_rej_ok, err_rej_ok) = run_verso(&[
+        "verify-receipt",
+        reject_rec.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--sign-key",
+        key_file.to_str().unwrap(),
+    ]);
+    assert_eq!(c_rej_ok, 0, "unapplied base should match REJECT receipt:\n{out_rej_ok}\n{err_rej_ok}");
+    // Manually applying the rejected diff onto the live repo must fail closed
+    fs::write(repo.join("src/math.c"), bad_src).unwrap();
+    let (c_rej_bad, _, err_rej_bad) = run_verso(&[
+        "verify-receipt",
+        reject_rec.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--repo",
+        repo.to_str().unwrap(),
+        "--sign-key",
+        key_file.to_str().unwrap(),
+    ]);
+    assert_ne!(c_rej_bad, 0, "live repo matching a REJECT candidate MUST fail verification");
+    assert!(err_rej_bad.contains("REJECTED_CANDIDATE_APPLIED"), "{err_rej_bad}");
+
+    let _ = fs::remove_dir_all(&root);
+}

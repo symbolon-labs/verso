@@ -88,7 +88,7 @@ pub(crate) enum HandleArgPattern {
     ProdBufLenScalar,
     ProdCStrOutInt,
     ProdBufLenOutInt,
-    /// `(const char*|char*, mut_buf errbuf, len_t errbufsz)` — e.g. `toml_parse(conf, errbuf, errbufsz)`
+    /// `(const char*|char*, mut_buf errbuf, len_t errbufsz)`, e.g. `toml_parse(conf, errbuf, errbufsz)`
     ProdCStrMutBufLen,
     // Consumer / Derived patterns (param 0 is the target handle)
     HandleOnly,
@@ -103,11 +103,11 @@ pub(crate) enum HandleArgPattern {
     HandleBufLenScalar,
     HandleMutBufLen,
     HandleMutBufLenScalar,
-    /// `(H, H2)` or `(H, H2, scalar)` — read-only comparison OR 2-arg TakeChild
+    /// `(H, H2)` or `(H, H2, scalar)`: read-only comparison OR 2-arg TakeChild
     HandleTwoHandles { has_scalar: bool },
-    /// `(H, const char *, ChildH)` — TakeChild with key (e.g. `AddItemToObject`, `json_object_set_value`)
+    /// `(H, const char *, ChildH)`: TakeChild with key (e.g. `AddItemToObject`, `json_object_set_value`)
     HandleCStrChild,
-    /// `(H, scalar, ChildH)` — TakeChild with index (e.g. `InsertItemInArray`, `ReplaceItemInArray`)
+    /// `(H, scalar, ChildH)`: TakeChild with index (e.g. `InsertItemInArray`, `ReplaceItemInArray`)
     HandleScalarChild,
 }
 

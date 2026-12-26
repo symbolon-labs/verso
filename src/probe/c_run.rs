@@ -48,9 +48,19 @@ pub(crate) fn compile_c_sandboxed(
     timeout_secs: u64,
 ) -> Result<crate::sandbox::ExecResult, String> {
     let cc_tmp = td.join(format!("cc-tmp-{tag}"));
+    let zig_cache = td.join("zig-cache");
     let _ = fs::create_dir_all(&cc_tmp);
+    let _ = fs::create_dir_all(&zig_cache);
     let mut env = BTreeMap::new();
     env.insert("TMPDIR".into(), cc_tmp.to_string_lossy().into_owned());
+    env.insert(
+        "ZIG_GLOBAL_CACHE_DIR".into(),
+        zig_cache.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "ZIG_LOCAL_CACHE_DIR".into(),
+        zig_cache.to_string_lossy().into_owned(),
+    );
     run_workspace_sandboxed(
         cmd,
         td,
@@ -154,6 +164,46 @@ fn resolve_cc_backend(
             }
             Ok((vec![clang_bin.into()], "clang", false, true))
         }
+    }
+}
+
+fn defined_external_c_symbols(objs: &[PathBuf]) -> Option<BTreeSet<String>> {
+    if objs.is_empty() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new("nm");
+    cmd.args(["-g", "-P"]);
+    for o in objs {
+        cmd.arg(o);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut syms = BTreeSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let Some(raw_sym) = parts.next() else {
+            continue;
+        };
+        let Some(kind) = parts.next() else {
+            continue;
+        };
+        if matches!(kind, "T" | "W") {
+            let name = if cfg!(target_os = "macos") {
+                raw_sym.strip_prefix('_').unwrap_or(raw_sym)
+            } else {
+                raw_sym
+            };
+            if !name.is_empty() {
+                syms.insert(name.to_string());
+            }
+        }
+    }
+    if syms.is_empty() {
+        None
+    } else {
+        Some(syms)
     }
 }
 
@@ -553,6 +603,30 @@ pub fn run_c_probe_with_backend(
                 break;
             }
             cov_objs.push(obj);
+        }
+
+        // Filter parsed C signatures against the compiler's actual externally-defined `.o` symbols
+        // so `#ifdef`-disabled functions or macro-made-`static` symbols (e.g. `JSON_STATIC`) never break linking.
+        if cov_build_ok && !is_cpp {
+            if let Some(ext_syms) = defined_external_c_symbols(&cov_objs) {
+                sigs.retain(|s| ext_syms.contains(&s.name));
+                all_sigs.retain(|s| ext_syms.contains(&s.name));
+                handle_graphs = build_handle_graphs(&all_sigs);
+                if let Some(filter) = only_funcs {
+                    handle_graphs.retain(|g| {
+                        g.ops.iter().any(|o| filter.contains(&o.sig.name))
+                            || g.destructors
+                                .iter()
+                                .flatten()
+                                .any(|d| filter.contains(&d.name))
+                    });
+                }
+                if sigs.is_empty() && handle_graphs.is_empty() {
+                    return Err(
+                        "no externally linked C functions found in compiled object files".into(),
+                    );
+                }
+            }
         }
 
         let cov_bin = td.join(format!("probe_{ubsan_name}"));

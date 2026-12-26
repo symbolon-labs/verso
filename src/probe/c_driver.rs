@@ -1493,8 +1493,8 @@ static size_t mutate_buf(const EvoBuf *corpus, size_t ccount, uint8_t *out, int 
                                          int k = (int)(next_u64() % {n_params});\n\
                                          uint64_t op = next_u64() % 6;\n\
                                          if (op == 0 && N_MINED_INTS > 1) cur[k] = MINED_INTS[1 + (next_u64() % (N_MINED_INTS - 1))];\n\
-                                         else if (op == 1) cur[k] += (int64_t)(next_u64() % 71) - 35;\n\
-                                         else if (op == 2) cur[k] ^= (1LL << (next_u64() % 31));\n\
+                                         else if (op == 1) cur[k] = (int64_t)((uint64_t)cur[k] + (uint64_t)((int64_t)(next_u64() % 71) - 35));\n\
+                                         else if (op == 2) cur[k] = (int64_t)((uint64_t)cur[k] ^ (1ULL << (next_u64() % 31)));\n\
                                          else if (op == 3) cur[k] = (int64_t)B_I32[next_u64() % (sizeof(B_I32)/sizeof(B_I32[0]))];\n\
                                          else if (op == 4 && sc_cnt > 1) cur[k] = sc_corpus[next_u64() % sc_cnt][k];\n\
                                          else cur[k] = (int64_t)(int32_t)(next_u64() & 0xFFFFFFFFu);\n\

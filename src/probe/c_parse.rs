@@ -333,6 +333,15 @@ fn is_c_api_decorator(tok: &str) -> bool {
             | "EXPORT"
             | "API"
             | "PUBLIC"
+            | "EXTERN"
+            | "DLLEXPORT"
+            | "DLLIMPORT"
+            | "XMLCALL"
+            | "LIBEXPORT"
+            | "SHARED_EXPORT"
+            | "C_API"
+            | "VISIBLE"
+            | "EXPORTED"
     ) {
         return true;
     }
@@ -343,10 +352,69 @@ fn is_c_api_decorator(tok: &str) -> bool {
         && (tok.ends_with("_API")
             || tok.ends_with("_EXPORT")
             || tok.ends_with("_PUBLIC")
+            || tok.ends_with("_EXTERN")
+            || tok.ends_with("_DLLEXPORT")
+            || tok.ends_with("_DLLIMPORT")
+            || tok.ends_with("_CALL")
+            || tok.ends_with("_FUNC")
+            || tok.ends_with("_FN")
+            || tok.ends_with("_VISIBILITY")
             || tok.ends_with("_DEF")
             || tok.ends_with("_DECL")
             || tok.starts_with("EXPORT_")
+            || tok.starts_with("EXTERN_")
+            || tok.starts_with("DLLEXPORT_")
             || tok.starts_with("API_"))
+}
+
+fn is_c_libc_or_fuzzer_symbol(name: &str) -> bool {
+    matches!(
+        name,
+        "main"
+            | "LLVMFuzzerTestOneInput"
+            | "LLVMFuzzerInitialize"
+            | "strdup"
+            | "strndup"
+            | "strnlen"
+            | "memmem"
+            | "memrchr"
+            | "strlcpy"
+            | "strlcat"
+            | "strerror"
+            | "open"
+            | "close"
+            | "read"
+            | "write"
+            | "socket"
+            | "listen"
+            | "shutdown"
+            | "bind"
+            | "connect"
+            | "accept"
+            | "opendir"
+            | "closedir"
+            | "readdir"
+            | "gethostbyname"
+            | "inet_addr"
+            | "malloc"
+            | "calloc"
+            | "realloc"
+            | "free"
+            | "_exit"
+            | "_kill"
+            | "_isatty"
+            | "_close"
+            | "_lseek"
+            | "_rename"
+            | "_link"
+            | "_unlink"
+            | "explicit_bzero"
+            | "timingsafe_bcmp"
+            | "timingsafe_memcmp"
+            | "arc4random_buf"
+            | "arc4random_uniform"
+            | "crypt_checkpass"
+    )
 }
 
 fn parse_c_type_inner(raw: &str, is_return: bool, typedefs: &CTypedefMap) -> Option<CType> {
@@ -597,7 +665,7 @@ pub fn parse_c_all_functions_with_typedefs(src: &str, typedefs: &CTypedefMap) ->
                     if let Some(sig) =
                         try_parse_c_header(&header, !extern_c_depths.is_empty(), typedefs)
                     {
-                        if sig.name != "main" && seen.insert(sig.name.clone()) {
+                        if !is_c_libc_or_fuzzer_symbol(&sig.name) && seen.insert(sig.name.clone()) {
                             out.push(sig);
                         }
                     }
@@ -755,25 +823,33 @@ pub(super) fn is_c_len_ty(ty: &CType) -> bool {
     matches!(ty, CType::SizeT | CType::Int | CType::I64 | CType::U32 | CType::UInt)
 }
 
-/// True when `p` looks like a buffer/string length parameter rather than an arbitrary scalar
-/// (flag, boolean, index, type enum, numeric value).
-pub(super) fn is_c_len_param(p: &CParam) -> bool {
-    if !is_c_len_ty(&p.ty) {
-        return false;
-    }
+fn is_c_definitely_not_len_param(p: &CParam) -> bool {
     let low = p.name.to_ascii_lowercase();
+    if low == "ix" || low.ends_with("_ix") {
+        return true;
+    }
     for not_len in [
         "flag", "opt", "mode", "type", "kind", "bool", "idx", "index", "pos", "offset", "seed",
         "hash", "line", "col", "val", "num", "base", "radix", "code", "err", "fmt", "format",
         "pretty", "recurse", "case", "sensit",
     ] {
         if low.contains(not_len) {
-            return false;
+            return true;
         }
+    }
+    false
+}
+
+/// True when `p` looks like a buffer/string length parameter rather than an arbitrary scalar
+/// (flag, boolean, index, type enum, numeric value).
+pub(super) fn is_c_len_param(p: &CParam) -> bool {
+    if !is_c_len_ty(&p.ty) || is_c_definitely_not_len_param(p) {
+        return false;
     }
     if p.ty == CType::SizeT {
         return true;
     }
+    let low = p.name.to_ascii_lowercase();
     if matches!(low.as_str(), "n" | "n1" | "n2" | "l" | "l1" | "l2" | "sz" | "cb") {
         return true;
     }
@@ -847,6 +923,7 @@ pub(super) fn classify_c_sig(sig: &CFuncSig) -> Option<CSigPattern> {
     if p.len() == 3
         && is_c_const_buf(&p[0].ty)
         && is_c_len_ty(&p[1].ty)
+        && !is_c_definitely_not_len_param(&p[1])
         && is_c_scalar(&p[2].ty)
         && !matches!(p[2].ty, CType::Float | CType::Double)
     {
@@ -855,6 +932,7 @@ pub(super) fn classify_c_sig(sig: &CFuncSig) -> Option<CSigPattern> {
     if (p.len() == 2 || p.len() == 3)
         && is_c_const_buf(&p[0].ty)
         && is_c_len_ty(&p[1].ty)
+        && !is_c_definitely_not_len_param(&p[1])
         && (p.len() == 2
             || matches!(
                 p[2].ty,
@@ -1114,6 +1192,28 @@ mod tests {
         // `json_free_serialized_string` must NOT be classified as stateless MutCStr
         let jfree = sigs.iter().find(|s| s.name == "json_free_serialized_string").unwrap();
         assert!(classify_c_sig(jfree).is_none());
+    }
+
+    #[test]
+    fn strips_extern_dllexport_macros_skips_libc_and_rejects_enum_ix_as_len() {
+        let hdr = "enum tg_index { TG_NONE = 0 };";
+        let src = r#"
+            JSON_EXTERN bool json_valid(const char *json_str) { return json_str != 0; }
+            UTF8PROC_DLLEXPORT bool utf8proc_codepoint_valid(int32_t uc) { return uc >= 0; }
+            char *strdup(const char *s) { return (char *)s; }
+            int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) { (void)data; (void)size; return 0; }
+            int tg_parse_geojson_ix(const char *geojson, enum tg_index ix) { (void)geojson; (void)ix; return 0; }
+        "#;
+        let mut tmap = CTypedefMap::default();
+        mine_typedefs_from_src(hdr, &mut tmap);
+        let sigs = parse_c_all_functions_with_typedefs(src, &tmap);
+        let names: Vec<&str> = sigs.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"json_valid"));
+        assert!(names.contains(&"utf8proc_codepoint_valid"));
+        assert!(!names.contains(&"strdup"));
+        assert!(!names.contains(&"LLVMFuzzerTestOneInput"));
+        let tg = sigs.iter().find(|s| s.name == "tg_parse_geojson_ix").unwrap();
+        assert!(classify_c_sig(tg).is_none());
     }
 }
 

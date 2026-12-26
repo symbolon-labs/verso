@@ -13,8 +13,8 @@ use crate::git::{extract_head_tree, extract_staged_tree};
 use crate::json::Json;
 use crate::probe::{
     build_handle_graphs, mine_c_typedefs, parse_c_all_functions_with_typedefs, parse_c_functions,
-    parse_rust_functions, parse_rust_impls, run_c_probe_with_backend, run_rust_probe_filtered,
-    CcBackend, ProbeFinding, ProbeReport,
+    parse_rust_assoc_functions, parse_rust_functions, parse_rust_impls, run_c_probe_with_backend,
+    run_rust_probe_filtered, CcBackend, ProbeFinding, ProbeReport,
 };
 use crate::probe_py::run_python_probe;
 use crate::probe_zig::{parse_zig_functions, run_zig_probe};
@@ -507,6 +507,9 @@ pub fn run_bdiff_repo(
                     if let Ok(src) = fs::read_to_string(root_p.join(r)) {
                         for s in parse_rust_functions("", &src) {
                             set.insert(s.name);
+                        }
+                        for (tname, s) in parse_rust_assoc_functions("", &src) {
+                            set.insert(format!("{tname}::{}", s.name));
                         }
                         for imp in parse_rust_impls("", &src) {
                             for m in imp.methods {

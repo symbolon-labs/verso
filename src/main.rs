@@ -1,4 +1,4 @@
-//! VERSO CLI v0.10.0: Zero-flag repo auto-discovery, C/C++ handle-graph lifecycle synthesis, upgraded Rust/Zig zero-test synthesis, allowlist OS-sandboxed agent cage & builds (read/write/net/env), transactional rollback apply, HMAC-SHA256 receipts, stateful ddmin, bdiff & SARIF/HTML.
+//! VERSO CLI v0.10.1: Zero-flag repo auto-discovery, C/C++ handle-graph lifecycle synthesis, upgraded Rust/Zig zero-test synthesis, allowlist OS-sandboxed agent cage & builds (read/write/net/env), transactional rollback apply, HMAC-SHA256 receipts, stateful ddmin, bdiff & SARIF/HTML.
 
 mod bdiff;
 mod cage;

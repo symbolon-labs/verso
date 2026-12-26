@@ -2012,3 +2012,176 @@ pub fn encode_into(src: []const u8, dst: []u8) ![]const u8 {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn probe_rust_strips_dev_deps_lto_abort_and_probes_generics_and_assoc_fns() {
+    let root = fresh_dir("rust-v010-unlockers");
+    let member = root.join("crates/demo-member");
+    fs::create_dir_all(member.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/demo-member"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[profile.release]
+lto = true
+panic = "abort"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        r#"[package]
+name = "demo-member"
+version.workspace = true
+edition.workspace = true
+
+[dev-dependencies]
+nonexistent_bench_dep_verso = "99.9.9"
+
+[[bench]]
+name = "fake_bench"
+harness = false
+"#,
+    )
+    .unwrap();
+    fs::write(
+        member.join("src/lib.rs"),
+        r#"
+mod doc;
+pub use doc::{
+    Doc,
+};
+
+pub fn slug_prefix<S: AsRef<str>>(input: S, n: usize) -> String {
+    let s = input.as_ref();
+    let k = n.min(s.len());
+    s[..k].to_string()
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        member.join("src/doc.rs"),
+        r#"
+pub struct Doc<'a>(&'a str);
+
+impl<'a> Doc<'a> {
+    pub fn parse(text: &'a str) -> Result<Self, ()> {
+        if text.is_empty() {
+            return Err(());
+        }
+        Ok(Self(text))
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let out_bad = Command::new(VERSO_BIN)
+        .args(["probe", member.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let s_bad = String::from_utf8_lossy(&out_bad.stdout);
+    let e_bad = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(
+        !out_bad.status.success(),
+        "workspace member with bogus dev-dep + lto/abort must build and catch UTF-8 panic in generic fn:\n{s_bad}\n{e_bad}"
+    );
+    assert!(s_bad.contains("RUST_PANIC") && s_bad.contains("slug_prefix"), "{s_bad}");
+    assert!(s_bad.contains("Doc::parse"), "associated fn Doc::parse must be discovered and probed:\n{s_bad}");
+
+    // Fix slug_prefix and confirm CLEAN
+    fs::write(
+        member.join("src/lib.rs"),
+        r#"
+mod doc;
+pub use doc::{
+    Doc,
+};
+
+pub fn slug_prefix<S: AsRef<str>>(input: S, n: usize) -> String {
+    let s = input.as_ref();
+    let mut k = n.min(s.len());
+    while k > 0 && !s.is_char_boundary(k) {
+        k -= 1;
+    }
+    s[..k].to_string()
+}
+"#,
+    )
+    .unwrap();
+
+    let out_ok = Command::new(VERSO_BIN)
+        .args(["probe", member.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let s_ok = String::from_utf8_lossy(&out_ok.stdout);
+    let e_ok = String::from_utf8_lossy(&out_ok.stderr);
+    assert!(
+        out_ok.status.success(),
+        "fixed workspace member must pass CLEAN:\n{s_ok}\n{e_ok}"
+    );
+    assert!(s_ok.contains("PROBE VERDICT: CLEAN"), "{s_ok}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn probe_c_strips_extern_dllexport_macros_and_skips_libc_strdup() {
+    let root = fresh_dir("c-v010-unlockers");
+    let c_path = root.join("codec.c");
+    fs::write(
+        &c_path,
+        r#"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define JSON_EXTERN
+#define UTF8PROC_DLLEXPORT
+
+char *strdup(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+#ifdef VERSO_NEVER_DEFINED_FEATURE
+int ghost_ifdef_fn(int x) { return x + 1; }
+#endif
+
+JSON_EXTERN int safe_len(const char *s, size_t len) {
+    return (s && len > 0) ? (int)(unsigned char)s[0] : 0;
+}
+
+UTF8PROC_DLLEXPORT int32_t buggy_add(int32_t a, int32_t b) {
+    return a + b;
+}
+"#,
+    )
+    .unwrap();
+
+    let out_bad = Command::new(VERSO_BIN)
+        .args(["probe", "--files", c_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let s_bad = String::from_utf8_lossy(&out_bad.stdout);
+    let e_bad = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(
+        !out_bad.status.success(),
+        "C file with JSON_EXTERN, UTF8PROC_DLLEXPORT, and strdup must build and catch UB in buggy_add:\n{s_bad}\n{e_bad}"
+    );
+    assert!(s_bad.contains("buggy_add"), "{s_bad}");
+    assert!(s_bad.contains("safe_len"), "{s_bad}");
+    assert!(!s_bad.contains("strdup("), "libc strdup must be skipped:\n{s_bad}");
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -2,13 +2,13 @@
 # Verified one-command installer for verso (Symbolon Labs)
 # Usage: curl -fsSL https://symbolonlabs.com/verso/install.sh | sh
 # Options:
-#   VERSO_VERSION=v0.10.0           Release tag (default: v0.10.0)
+#   VERSO_VERSION=v0.10.1           Release tag (default: v0.10.1)
 #   VERSO_INSTALL_DIR=~/.local/bin  Destination directory
 
 set -eu
 
 REPO="symbolon-labs/verso"
-DEFAULT_VERSION="v0.10.0"
+DEFAULT_VERSION="v0.10.1"
 VERSION="${VERSO_VERSION:-$DEFAULT_VERSION}"
 INSTALL_DIR="${VERSO_INSTALL_DIR:-$HOME/.local/bin}"
 OFF_ORIGIN_BASE="https://symbolonlabs.com/verso"
@@ -21,15 +21,15 @@ PINNED_SHA256=""
 case "$OS/$ARCH" in
   Darwin/arm64|Darwin/aarch64)
     ASSET="verso-aarch64-apple-darwin"
-    PINNED_SHA256="99019f0e43da01abf82c5c8085ab1cd791f45c7942a6e54ef12349e77cf34363"
+    PINNED_SHA256="6a19f185fd8aefb5f71cbf60ae3e8fa670ec3234fbc64a50d353ee5901cebe39"
     ;;
   Linux/x86_64|Linux/amd64)
     ASSET="verso-x86_64-unknown-linux-musl"
-    PINNED_SHA256="6c0930fa527588a0a7d7c5e2a2206bfe46f4ffbf69d336e6772123381fe612d4"
+    PINNED_SHA256="407fa39c61b13436536d07529e949a019f60b8a28cee7ae52727265275e59db4"
     ;;
   Linux/aarch64|Linux/arm64)
     ASSET="verso-aarch64-unknown-linux-musl"
-    PINNED_SHA256="44bdd17f015fd618d77d1c9c052afa19dc99c340a67e53f644aba7d1dfa3ac20"
+    PINNED_SHA256="b765d96f83b1fa8015cf05791b29014ef6a92a8f4ffa6f7fbf832d1aeb389cd7"
     ;;
   *)
     echo "verso: no prebuilt binary for $OS/$ARCH." >&2

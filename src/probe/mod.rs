@@ -28,7 +28,8 @@ pub(crate) use c_run::{
 pub use c_run::{run_c_probe, run_c_probe_with_backend, CcBackend};
 pub use format::{format_probe_report, probe_to_json};
 pub use rust_probe::{
-    parse_rust_functions, parse_rust_impls, run_rust_probe, run_rust_probe_filtered,
+    parse_rust_assoc_functions, parse_rust_functions, parse_rust_impls, run_rust_probe,
+    run_rust_probe_filtered,
 };
 pub(crate) use rust_probe::resolve_rust_file_exports;
 

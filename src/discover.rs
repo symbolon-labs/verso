@@ -5,7 +5,7 @@
 
 use crate::probe::{
     build_handle_graphs, mine_c_typedefs, parse_c_all_functions_with_typedefs, parse_c_functions,
-    parse_rust_functions, parse_rust_impls, resolve_rust_file_exports,
+    parse_rust_assoc_functions, parse_rust_functions, parse_rust_impls, resolve_rust_file_exports,
 };
 use crate::probe_zig::parse_zig_functions;
 use std::collections::BTreeSet;
@@ -286,7 +286,10 @@ fn discover_rust_in_crate(crate_dir: &Path) -> Option<DiscoveredTarget> {
         let Ok(src) = fs::read_to_string(&p) else {
             continue;
         };
-        if !parse_rust_functions("", &src).is_empty() || !parse_rust_impls("", &src).is_empty() {
+        if !parse_rust_functions("", &src).is_empty()
+            || !parse_rust_impls("", &src).is_empty()
+            || !parse_rust_assoc_functions("", &src).is_empty()
+        {
             files.push(rel.to_path_buf());
         }
     }

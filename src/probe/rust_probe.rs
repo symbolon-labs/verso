@@ -19,12 +19,204 @@ fn strip_rust_ref_lifetime(raw: &str) -> String {
     if let Some(after_amp) = s.strip_prefix('&') {
         let after_amp = after_amp.trim_start();
         if let Some(after_quote) = after_amp.strip_prefix('\'') {
-            let rest = after_quote
-                .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            let lt_len = after_quote
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if &after_quote[..lt_len] == "static" {
+                return s.to_string();
+            }
+            let rest = &after_quote[lt_len..];
             return format!("&{}", rest.trim_start());
         }
     }
     s.to_string()
+}
+
+fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' => angle = angle.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            c if c == sep && angle == 0 && paren == 0 && bracket == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if start <= s.len() {
+        parts.push(&s[start..]);
+    }
+    parts
+}
+
+fn find_matching_paren(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (rel, ch) in s[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open + rel);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_where_clause(s: &str) -> (&str, &str) {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i + 5 <= b.len() {
+        if &b[i..i + 5] == b"where" {
+            let before_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+            let after_ok = i + 5 == b.len()
+                || !(b[i + 5].is_ascii_alphanumeric() || b[i + 5] == b'_');
+            if before_ok && after_ok {
+                return (s[..i].trim(), s[i + 5..].trim());
+            }
+        }
+        i += 1;
+    }
+    (s.trim(), "")
+}
+
+fn is_rust_ident(s: &str) -> bool {
+    !s.is_empty()
+        && (s.as_bytes()[0].is_ascii_alphabetic() || s.as_bytes()[0] == b'_')
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// Parse `<...>` and optional `where ...` generic parameters into `(RustType, allows_ref_param)`.
+/// Supports lifetime params and `AsRef<str>` / `Into<String>` / `AsRef<[u8]>` type bounds.
+fn parse_rust_generic_bounds(
+    raw_name: &str,
+    where_clause: &str,
+) -> Option<BTreeMap<String, (RustType, bool)>> {
+    let mut raw_bounds: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(lt) = raw_name.find('<') {
+        let gt = raw_name.rfind('>')?;
+        if gt <= lt {
+            return None;
+        }
+        let inner = raw_name[lt + 1..gt].trim();
+        for part in split_top_level(inner, ',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if p.starts_with('\'') {
+                // Lifetime param `'a` or `'a: 'b`
+                continue;
+            }
+            if p.starts_with("const ") {
+                return None;
+            }
+            let (tname, bstr) = match p.split_once(':') {
+                Some((n, b)) => (n.trim(), Some(b.trim())),
+                None => (p, None),
+            };
+            if !is_rust_ident(tname) {
+                return None;
+            }
+            let entry = raw_bounds.entry(tname.to_string()).or_default();
+            if let Some(b) = bstr {
+                for tok in split_top_level(b, '+') {
+                    let tk = tok.trim();
+                    if !tk.is_empty() {
+                        entry.push(tk.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if !where_clause.trim().is_empty() {
+        for pred in split_top_level(where_clause, ',') {
+            let p = pred.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let (lhs, rhs) = p.split_once(':')?;
+            let lhs = lhs.trim();
+            if lhs.starts_with('\'') {
+                continue;
+            }
+            let entry = raw_bounds.get_mut(lhs)?;
+            for tok in split_top_level(rhs, '+') {
+                let tk = tok.trim();
+                if !tk.is_empty() {
+                    entry.push(tk.to_string());
+                }
+            }
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (tname, bounds) in raw_bounds {
+        let mut resolved: Option<RustType> = None;
+        let mut allows_unsized = false;
+        let mut saw_into_string = false;
+        for b in bounds {
+            let norm = b.replace(' ', "");
+            if norm.starts_with('\'') {
+                continue;
+            }
+            match norm.as_str() {
+                "?Sized" => allows_unsized = true,
+                "Sized" | "Send" | "Sync" | "Debug" | "Clone" | "Copy" | "PartialEq" | "Eq"
+                | "Hash" => {}
+                "AsRef<str>"
+                | "std::convert::AsRef<str>"
+                | "core::convert::AsRef<str>" => {
+                    if let Some(ref prev) = resolved {
+                        if *prev != RustType::StrSlice {
+                            return None;
+                        }
+                    }
+                    resolved = Some(RustType::StrSlice);
+                }
+                "Into<String>"
+                | "std::convert::Into<String>"
+                | "core::convert::Into<String>" => {
+                    if let Some(ref prev) = resolved {
+                        if *prev != RustType::StrSlice {
+                            return None;
+                        }
+                    }
+                    resolved = Some(RustType::StrSlice);
+                    saw_into_string = true;
+                }
+                "AsRef<[u8]>"
+                | "std::convert::AsRef<[u8]>"
+                | "core::convert::AsRef<[u8]>" => {
+                    if let Some(ref prev) = resolved {
+                        if *prev != RustType::ByteSlice {
+                            return None;
+                        }
+                    }
+                    resolved = Some(RustType::ByteSlice);
+                }
+                _ => return None,
+            }
+        }
+        let rty = resolved?;
+        out.insert(tname, (rty, allows_unsized && !saw_into_string));
+    }
+    Some(out)
 }
 
 fn is_lifetime_only_generics(before_paren: &str) -> bool {
@@ -209,7 +401,7 @@ fn parse_rust_type(raw: &str) -> Option<RustType> {
         "isize" => Some(RustType::Isize),
         "f32" => Some(RustType::F32),
         "f64" => Some(RustType::F64),
-        "&str" | "implAsRef<str>" => Some(RustType::StrSlice),
+        "&str" | "implAsRef<str>" | "implInto<String>" => Some(RustType::StrSlice),
         "&[u8]" | "implAsRef<[u8]>" => Some(RustType::ByteSlice),
         "&mut[u8]" => Some(RustType::ByteMutSlice),
         "&[i32]" => Some(RustType::I32Slice),
@@ -218,6 +410,33 @@ fn parse_rust_type(raw: &str) -> Option<RustType> {
         "&mut[f32]" => Some(RustType::F32MutSlice),
         _ => None,
     }
+}
+
+fn parse_rust_type_with_generics(
+    raw: &str,
+    generics: &BTreeMap<String, (RustType, bool)>,
+    used: &mut BTreeSet<String>,
+) -> Option<RustType> {
+    if let Some(ty) = parse_rust_type(raw) {
+        return Some(ty);
+    }
+    let stripped = strip_rust_ref_lifetime(raw);
+    let s = stripped.trim();
+    if let Some(after_amp) = s.strip_prefix('&') {
+        let inner = after_amp.trim();
+        if inner.starts_with("mut ") || inner == "mut" {
+            return None;
+        }
+        let (ty, allows_ref) = generics.get(inner)?;
+        if !allows_ref {
+            return None;
+        }
+        used.insert(inner.to_string());
+        return Some(ty.clone());
+    }
+    let (ty, _) = generics.get(s)?;
+    used.insert(s.to_string());
+    Some(ty.clone())
 }
 
 /// Mask Rust comments (`//`, nested `/* ... */`), normal/raw strings, and char literals
@@ -363,10 +582,8 @@ pub fn parse_rust_functions(module_path: &str, src: &str) -> Vec<RustFuncSig> {
 
     while i < lines.len() {
         let trimmed = lines[i].trim();
-        let before_paren = trimmed.split('(').next().unwrap_or("");
         if brace_depth == 0
             && strip_pub_fn_prefix(trimmed).is_some()
-            && is_lifetime_only_generics(before_paren)
             && !has_skip_cfg_attr(&lines, i)
         {
             let mut sig_buf = String::new();
@@ -398,11 +615,8 @@ pub fn parse_rust_functions(module_path: &str, src: &str) -> Vec<RustFuncSig> {
 fn try_parse_rust_fn(module_path: &str, raw: &str) -> Option<RustFuncSig> {
     let rest = strip_pub_fn_prefix(raw.trim())?;
     let open = rest.find('(')?;
-    let close = rest.find(')')?;
+    let close = find_matching_paren(rest, open)?;
     let raw_name = rest[..open].trim();
-    if !is_lifetime_only_generics(raw_name) {
-        return None;
-    }
     let name = raw_name.split('<').next().unwrap_or("").trim();
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;
@@ -413,11 +627,10 @@ fn try_parse_rust_fn(module_path: &str, raw: &str) -> Option<RustFuncSig> {
     }
     let after = rest[close + 1..].trim();
     let brace = after.find('{')?;
-    if after[..brace].contains(" where ") && !raw_name.contains('<') {
-        return None;
-    }
+    let (ret_raw, where_clause) = split_where_clause(&after[..brace]);
+    let generics = parse_rust_generic_bounds(raw_name, where_clause)?;
 
-    let ret_part = after[..brace]
+    let ret_part = ret_raw
         .trim()
         .strip_prefix("->")
         .map(str::trim)
@@ -427,16 +640,20 @@ fn try_parse_rust_fn(module_path: &str, raw: &str) -> Option<RustFuncSig> {
         || ret_part.contains("Result<");
 
     let mut params = Vec::new();
+    let mut used_generics = BTreeSet::new();
     if !params_str.is_empty() {
-        for part in params_str.split(',') {
+        for part in split_top_level(params_str, ',') {
             let part = part.trim();
             if part.is_empty() {
                 continue;
             }
             let (_pname, pty) = part.split_once(':')?;
-            let ty = parse_rust_type(pty)?;
+            let ty = parse_rust_type_with_generics(pty, &generics, &mut used_generics)?;
             params.push(RustParam { ty });
         }
+    }
+    if used_generics.len() != generics.len() {
+        return None;
     }
     if !rust_sig_supported(&params) {
         return None;
@@ -447,6 +664,121 @@ fn try_parse_rust_fn(module_path: &str, raw: &str) -> Option<RustFuncSig> {
         params,
         fallible,
     })
+}
+
+fn parse_inherent_impl_type_name(trimmed: &str) -> Option<String> {
+    if !trimmed.starts_with("impl") || trimmed.contains(" for ") {
+        return None;
+    }
+    let after_impl = trimmed.strip_prefix("impl")?.trim_start();
+    let (rest, had_generics) = if after_impl.starts_with('<') {
+        let mut depth = 0usize;
+        let mut close_idx = None;
+        for (idx, ch) in after_impl.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close_idx = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close_idx?;
+        if !is_lifetime_only_generics(&after_impl[..=close]) {
+            return None;
+        }
+        (after_impl[close + 1..].trim_start(), true)
+    } else if trimmed.starts_with("impl ") {
+        (after_impl, false)
+    } else {
+        return None;
+    };
+    let head = rest.split('{').next().unwrap_or("").trim();
+    let (head, where_c) = split_where_clause(head);
+    if !where_c.is_empty() {
+        return None;
+    }
+    let (tname, targ) = match head.find('<') {
+        Some(lt) => (head[..lt].trim(), Some(&head[lt..])),
+        None => (head.trim(), None),
+    };
+    if let Some(ta) = targ {
+        if !is_lifetime_only_generics(ta) {
+            return None;
+        }
+    } else if had_generics {
+        return None;
+    }
+    if !tname.is_empty()
+        && tname.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && tname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        Some(tname.to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract stateless associated `pub fn`s inside inherent `impl Type` / `impl<'a> Type<'a>` blocks
+/// (e.g. `Document::parse(&str)`, `FileFormat::from_bytes(&[u8])`, `Cron::parse(&str)`).
+/// Returns `(type_name, RustFuncSig)` with `sig.module_path` set to `[module_path::]TypeName`.
+pub fn parse_rust_assoc_functions(module_path: &str, src: &str) -> Vec<(String, RustFuncSig)> {
+    let masked = mask_rust_comments_and_literals(src);
+    let mut out = Vec::new();
+    let lines: Vec<&str> = masked.lines().collect();
+    let mut brace_depth = 0usize;
+    let mut active_impl: Option<String> = None;
+
+    for (i, &line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if brace_depth == 0 {
+            if let Some(tname) = parse_inherent_impl_type_name(trimmed) {
+                if !has_skip_cfg_attr(&lines, i) && !is_private_type_def_in_file(&masked, &tname) {
+                    active_impl = Some(tname);
+                }
+            }
+        } else if brace_depth == 1 {
+            if let Some(ref tname) = active_impl {
+                if strip_pub_fn_prefix(trimmed).is_some() && !has_skip_cfg_attr(&lines, i) {
+                    let mut sig_buf = String::new();
+                    let mut j = i;
+                    while j < lines.len() {
+                        sig_buf.push_str(lines[j].trim());
+                        sig_buf.push(' ');
+                        if lines[j].contains('{') {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    let assoc_mod = if module_path.is_empty() {
+                        tname.clone()
+                    } else {
+                        format!("{module_path}::{tname}")
+                    };
+                    if let Some(sig) = try_parse_rust_fn(&assoc_mod, &sig_buf) {
+                        out.push((tname.clone(), sig));
+                    }
+                }
+            }
+        }
+        for ch in trimmed.chars() {
+            match ch {
+                '{' => brace_depth += 1,
+                '}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    if brace_depth == 0 {
+                        active_impl = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// Extract stateful `impl TypeName { pub fn new(...) ... pub fn method(&self / &mut self, ...) }` blocks.
@@ -481,13 +813,12 @@ pub fn parse_rust_impls(module_path: &str, src: &str) -> Vec<RustImplSig> {
                 ctor = None;
                 methods.clear();
             }
-        } else if brace_depth == 1 && active_impl.is_some() {
-            let before_paren = trimmed.split('(').next().unwrap_or("");
-            if strip_pub_fn_prefix(trimmed).is_some()
-                && is_lifetime_only_generics(before_paren)
-                && !has_skip_cfg_attr(&lines, i)
-            {
-                let mut sig_buf = String::new();
+        } else if brace_depth == 1
+            && active_impl.is_some()
+            && strip_pub_fn_prefix(trimmed).is_some()
+            && !has_skip_cfg_attr(&lines, i)
+        {
+            let mut sig_buf = String::new();
                 let mut j = i;
                 while j < lines.len() {
                     sig_buf.push_str(lines[j].trim());
@@ -498,99 +829,106 @@ pub fn parse_rust_impls(module_path: &str, src: &str) -> Vec<RustImplSig> {
                     j += 1;
                 }
                 if let Some(rest) = strip_pub_fn_prefix(sig_buf.trim()) {
-                    if let (Some(open), Some(close)) = (rest.find('('), rest.find(')')) {
-                        let raw_mname = rest[..open].trim();
-                        let mname = raw_mname.split('<').next().unwrap_or("").trim();
-                        let pstr = rest[open + 1..close].trim();
-                        let after = rest[close + 1..].trim();
-                        let ret_part = after
-                            .split('{')
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .strip_prefix("->")
-                            .map(str::trim)
-                            .unwrap_or("()");
+                    if let Some(open) = rest.find('(') {
+                        if let Some(close) = find_matching_paren(rest, open) {
+                            let raw_mname = rest[..open].trim();
+                            let mname = raw_mname.split('<').next().unwrap_or("").trim();
+                            let pstr = rest[open + 1..close].trim();
+                            let after = rest[close + 1..].trim();
+                            let before_brace = after.split('{').next().unwrap_or("").trim();
+                            let (ret_raw, where_c) = split_where_clause(before_brace);
+                            let ret_part = ret_raw
+                                .trim()
+                                .strip_prefix("->")
+                                .map(str::trim)
+                                .unwrap_or("()");
 
-                        let tname_ref = active_impl.as_deref().unwrap_or("");
-                        if mname == "new" && !pstr.contains("self") {
-                            let mut cparams = Vec::new();
-                            let mut ok = true;
-                            for part in pstr.split(',') {
-                                let part = part.trim();
-                                if part.is_empty() {
-                                    continue;
-                                }
-                                if let Some((_, pty)) = part.split_once(':') {
-                                    if let Some(ty) = parse_rust_type(pty) {
-                                        if matches!(
-                                            ty,
-                                            RustType::Usize
-                                                | RustType::U32
-                                                | RustType::I32
-                                                | RustType::Bool
-                                        ) {
-                                            cparams.push(RustParam { ty });
+                            if let Some(generics) = parse_rust_generic_bounds(raw_mname, where_c) {
+                                let tname_ref = active_impl.as_deref().unwrap_or("");
+                                if mname == "new" && !pstr.contains("self") && generics.is_empty() {
+                                    let mut cparams = Vec::new();
+                                    let mut ok = true;
+                                    for part in split_top_level(pstr, ',') {
+                                        let part = part.trim();
+                                        if part.is_empty() {
                                             continue;
                                         }
+                                        if let Some((_, pty)) = part.split_once(':') {
+                                            if let Some(ty) = parse_rust_type(pty) {
+                                                if matches!(
+                                                    ty,
+                                                    RustType::Usize
+                                                        | RustType::U32
+                                                        | RustType::I32
+                                                        | RustType::Bool
+                                                ) {
+                                                    cparams.push(RustParam { ty });
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        ok = false;
+                                        break;
                                     }
-                                }
-                                ok = false;
-                                break;
-                            }
-                            let ret_kind = if ret_part == "Self" || ret_part == tname_ref {
-                                Some(CtorRetKind::Direct)
-                            } else if ret_part == "Option<Self>"
-                                || ret_part == format!("Option<{tname_ref}>")
-                            {
-                                Some(CtorRetKind::Option)
-                            } else if ret_part.starts_with("Result<Self")
-                                || ret_part.starts_with(&format!("Result<{tname_ref}"))
-                            {
-                                Some(CtorRetKind::Result)
-                            } else {
-                                None
-                            };
-                            // Supports 0-arg `pub fn new() -> Self` as well as 1..=4 scalar args!
-                            if ok && cparams.len() <= 4 {
-                                if let Some(rk) = ret_kind {
-                                    ctor = Some((cparams, rk));
-                                }
-                            }
-                        } else if let Some((is_mut, rest_p)) = parse_self_receiver(pstr) {
-                            let mut mparams = Vec::new();
-                            let mut ok = true;
-                            if !rest_p.is_empty() {
-                                for part in rest_p.split(',') {
-                                    let part = part.trim();
-                                    if part.is_empty() {
-                                        continue;
-                                    }
-                                    if let Some((_, pty)) = part.split_once(':') {
-                                        if let Some(ty) = parse_rust_type(pty) {
-                                            mparams.push(RustParam { ty });
-                                            continue;
+                                    let ret_kind = if ret_part == "Self" || ret_part == tname_ref {
+                                        Some(CtorRetKind::Direct)
+                                    } else if ret_part == "Option<Self>"
+                                        || ret_part == format!("Option<{tname_ref}>")
+                                    {
+                                        Some(CtorRetKind::Option)
+                                    } else if ret_part.starts_with("Result<Self")
+                                        || ret_part.starts_with(&format!("Result<{tname_ref}"))
+                                    {
+                                        Some(CtorRetKind::Result)
+                                    } else {
+                                        None
+                                    };
+                                    // Supports 0-arg `pub fn new() -> Self` as well as 1..=4 scalar args!
+                                    if ok && cparams.len() <= 4 {
+                                        if let Some(rk) = ret_kind {
+                                            ctor = Some((cparams, rk));
                                         }
                                     }
-                                    ok = false;
-                                    break;
+                                } else if let Some((is_mut, rest_p)) = parse_self_receiver(pstr) {
+                                    let mut mparams = Vec::new();
+                                    let mut used_g = BTreeSet::new();
+                                    let mut ok = true;
+                                    if !rest_p.is_empty() {
+                                        for part in split_top_level(rest_p, ',') {
+                                            let part = part.trim();
+                                            if part.is_empty() {
+                                                continue;
+                                            }
+                                            if let Some((_, pty)) = part.split_once(':') {
+                                                if let Some(ty) = parse_rust_type_with_generics(
+                                                    pty,
+                                                    &generics,
+                                                    &mut used_g,
+                                                ) {
+                                                    mparams.push(RustParam { ty });
+                                                    continue;
+                                                }
+                                            }
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    let fallible = ret_part.starts_with("Option<")
+                                        || ret_part.starts_with("Result<")
+                                        || ret_part == "bool";
+                                    if ok && used_g.len() == generics.len() && mparams.len() <= 5 {
+                                        methods.push(RustMethodSig {
+                                            name: mname.to_string(),
+                                            is_mut,
+                                            params: mparams,
+                                            fallible,
+                                        });
+                                    }
                                 }
-                            }
-                            let fallible = ret_part.starts_with("Option<")
-                                || ret_part.starts_with("Result<")
-                                || ret_part == "bool";
-                            if ok && mparams.len() <= 5 {
-                                methods.push(RustMethodSig {
-                                    name: mname.to_string(),
-                                    is_mut,
-                                    params: mparams,
-                                    fallible,
-                                });
                             }
                         }
                     }
                 }
-            }
         }
 
         for ch in trimmed.chars() {
@@ -626,23 +964,27 @@ fn synthesize_rust_probe_test(
     sigs: &[RustFuncSig],
     impls: &[RustImplSig],
     dict: &LiteralDict,
+    as_main: bool,
 ) -> String {
     let mut s = String::new();
-    s.push_str(
-        "use std::panic::{catch_unwind, AssertUnwindSafe};\n\n\
+    let entry_hdr = if as_main {
+        "#[allow(warnings)]\nfn main() {\n"
+    } else {
+        "#[test]\n#[allow(warnings)]\nfn verso_auto_probe_all() {\n"
+    };
+    s.push_str(&format!(
+        "use std::panic::{{catch_unwind, AssertUnwindSafe}};\n\n\
          struct _VersoWrap<'a, T>(&'a T);\n\
-         trait _VersoFmtDebug { fn _verso_fmt(&self) -> String; }\n\
-         impl<T: std::fmt::Debug> _VersoFmtDebug for &_VersoWrap<'_, T> {\n\
-             fn _verso_fmt(&self) -> String { format!(\"{:?}\", self.0) }\n\
-         }\n\
-         trait _VersoFmtFallback { fn _verso_fmt(&self) -> String; }\n\
-         impl<T> _VersoFmtFallback for _VersoWrap<'_, T> {\n\
-             fn _verso_fmt(&self) -> String { \"OK\".to_string() }\n\
-         }\n\n\
-         #[test]\n\
-         #[allow(warnings)]\n\
-         fn verso_auto_probe_all() {\n",
-    );
+         trait _VersoFmtDebug {{ fn _verso_fmt(&self) -> String; }}\n\
+         impl<T: std::fmt::Debug> _VersoFmtDebug for &_VersoWrap<'_, T> {{\n\
+             fn _verso_fmt(&self) -> String {{ format!(\"{{:?}}\", self.0) }}\n\
+         }}\n\
+         trait _VersoFmtFallback {{ fn _verso_fmt(&self) -> String; }}\n\
+         impl<T> _VersoFmtFallback for _VersoWrap<'_, T> {{\n\
+             fn _verso_fmt(&self) -> String {{ \"OK\".to_string() }}\n\
+         }}\n\n\
+         {entry_hdr}"
+    ));
 
     let mined_str_lits: Vec<String> = dict
         .strings
@@ -663,6 +1005,11 @@ fn synthesize_rust_probe_test(
             format!("{crate_ident}::{}", sig.name)
         } else {
             format!("{crate_ident}::{}::{}", sig.module_path, sig.name)
+        };
+        let disp_name = if sig.module_path.is_empty() {
+            sig.name.as_str().to_string()
+        } else {
+            format!("{}::{}", sig.module_path, sig.name)
         };
         s.push_str(&format!(
             "    // Probe {full_fn}\n    {{\n        let mut call_id: usize = {fn_idx} * 10000;\n"
@@ -697,7 +1044,7 @@ fn synthesize_rust_probe_test(
             call_id += 1;
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 1 && sig.params[0].ty == RustType::F32Slice {
             s.push_str(&format!(
@@ -718,7 +1065,7 @@ fn synthesize_rust_probe_test(
             call_id += 1;
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 1 && sig.params[0].ty == RustType::StrSlice {
             s.push_str(&format!(
@@ -742,7 +1089,7 @@ fn synthesize_rust_probe_test(
             call_id += 1;
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 2
             && sig.params[0].ty == RustType::StrSlice
@@ -768,7 +1115,7 @@ fn synthesize_rust_probe_test(
             }}
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 2
             && sig.params[0].ty == RustType::StrSlice
@@ -797,7 +1144,7 @@ fn synthesize_rust_probe_test(
             }}
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 2
             && sig.params[0].ty == RustType::ByteSlice
@@ -827,7 +1174,7 @@ fn synthesize_rust_probe_test(
             }}
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 2
             && ((sig.params[0].ty == RustType::ByteSlice
@@ -874,7 +1221,7 @@ fn synthesize_rust_probe_test(
             }}
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 2
             && sig.params[0].ty == RustType::ByteSlice
@@ -905,7 +1252,7 @@ fn synthesize_rust_probe_test(
             }}
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 2
             && sig.params[0].ty == RustType::F32Slice
@@ -928,7 +1275,7 @@ fn synthesize_rust_probe_test(
             call_id += 1;
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 2
             && sig.params[0].ty == RustType::F32MutSlice
@@ -951,7 +1298,7 @@ fn synthesize_rust_probe_test(
             call_id += 1;
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 1 && sig.params[0].ty == RustType::ByteSlice {
             s.push_str(&format!(
@@ -980,7 +1327,7 @@ fn synthesize_rust_probe_test(
             call_id += 1;
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 1 && sig.params[0].ty == RustType::ByteMutSlice {
             s.push_str(&format!(
@@ -1005,7 +1352,7 @@ fn synthesize_rust_probe_test(
             call_id += 1;
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 1 && sig.params[0].ty == RustType::I32Slice {
             s.push_str(&format!(
@@ -1026,7 +1373,7 @@ fn synthesize_rust_probe_test(
             call_id += 1;
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 1 && sig.params[0].ty == RustType::UsizeSlice {
             s.push_str(&format!(
@@ -1046,7 +1393,7 @@ fn synthesize_rust_probe_test(
             call_id += 1;
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.len() == 5
             && sig.params[0].ty == RustType::F32Slice
@@ -1081,7 +1428,7 @@ fn synthesize_rust_probe_test(
             call_id += 1;
         }}
 "#,
-                sig.name
+                disp_name
             ));
         } else if sig.params.iter().all(|p| {
             matches!(
@@ -1136,7 +1483,7 @@ fn synthesize_rust_probe_test(
                              }}\n\
                              call_id += 1;\n\
                          }}\n",
-                sig.name
+                disp_name
             ));
         }
 
@@ -1500,6 +1847,143 @@ fn synthesize_rust_probe_test(
     s
 }
 
+/// Section-aware `Cargo.toml` package name parser (preserves hyphens for `cargo -p <name>`).
+fn package_name_from_cargo_toml(repo: &Path) -> Result<String, String> {
+    let raw = fs::read_to_string(repo.join("Cargo.toml"))
+        .map_err(|e| format!("failed to read Cargo.toml: {e}"))?;
+    let mut section = String::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with('[') {
+            section = t.to_string();
+            continue;
+        }
+        if section == "[package]" {
+            if let Some(rest) = t.strip_prefix("name") {
+                if let Some(rhs) = rest.trim_start().strip_prefix('=') {
+                    let name = rhs
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'');
+                    if !name.is_empty() {
+                        return Ok(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Err("could not detect [package] name in Cargo.toml".into())
+}
+
+/// Walk up parent directories (up to 3 levels) to detect an enclosing `[workspace]` root `Cargo.toml`.
+fn find_enclosing_workspace_root(crate_dir: &Path) -> Option<PathBuf> {
+    let mut cur = crate_dir.parent();
+    for _ in 0..3 {
+        let d = cur?;
+        let manifest = d.join("Cargo.toml");
+        if manifest.is_file() {
+            if let Ok(raw) = fs::read_to_string(&manifest) {
+                if raw.lines().any(|l| l.trim() == "[workspace]") {
+                    return Some(d.to_path_buf());
+                }
+            }
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+/// Sanitize an ephemeral staged copy of `Cargo.toml` so `cargo build --bin verso_auto_probe`
+/// skips heavy `[dev-dependencies]` / benches / examples / tests, avoids `lto` / `panic = "abort"`,
+/// and optionally isolates a single workspace member so unrelated sibling crates don't break offline builds.
+fn sanitize_staged_cargo_toml(
+    raw: &str,
+    strip_dev_and_targets: bool,
+    add_probe_bin: bool,
+    only_workspace_member: Option<&str>,
+) -> String {
+    let mut out = String::with_capacity(raw.len() + 96);
+    let mut section = String::new();
+    let mut skip_section = false;
+    let mut skip_array_depth = 0usize;
+
+    for line in raw.lines() {
+        let t = line.trim();
+        if skip_array_depth > 0 {
+            let code = t.split('#').next().unwrap_or("");
+            for ch in code.chars() {
+                match ch {
+                    '[' => skip_array_depth += 1,
+                    ']' => skip_array_depth = skip_array_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            section = t.to_string();
+            let low = section.to_ascii_lowercase();
+            skip_section = strip_dev_and_targets
+                && (low == "[dev-dependencies]"
+                    || low.starts_with("[dev-dependencies.")
+                    || low.ends_with(".dev-dependencies]")
+                    || low.contains(".dev-dependencies.")
+                    || low == "[[bench]]"
+                    || low == "[[example]]"
+                    || low == "[[test]]");
+            if !skip_section {
+                out.push_str(line);
+                out.push('\n');
+            }
+            continue;
+        }
+        if skip_section {
+            continue;
+        }
+        if section == "[workspace]" {
+            if let Some(member) = only_workspace_member {
+                if let Some((lhs, rhs)) = t.split_once('=') {
+                    let key = lhs.trim();
+                    if matches!(key, "members" | "default-members") {
+                        let code = rhs.split('#').next().unwrap_or("");
+                        let mut depth = 0usize;
+                        for ch in code.chars() {
+                            match ch {
+                                '[' => depth += 1,
+                                ']' => depth = depth.saturating_sub(1),
+                                _ => {}
+                            }
+                        }
+                        skip_array_depth = depth;
+                        if key == "members" {
+                            out.push_str(&format!("members = [{member:?}]\n"));
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        if section.starts_with("[profile.") {
+            let key = t.split('=').next().unwrap_or("").trim();
+            if matches!(key, "lto" | "panic") {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if add_probe_bin {
+        out.push_str("\n[[bin]]\nname = \"verso_auto_probe\"\npath = \".verso_probe_bin.rs\"\n");
+    }
+    out
+}
+
 /// Section-aware `Cargo.toml` crate identifier parser (prefers `[lib] name`, then `[package] name`).
 fn crate_ident_from_cargo_toml(repo: &Path) -> Result<String, String> {
     let raw = fs::read_to_string(repo.join("Cargo.toml"))
@@ -1595,19 +2079,20 @@ pub(crate) fn resolve_rust_file_exports(crate_dir: &Path, rel_path: &str) -> Opt
     let mut glob_reexports = BTreeSet::new();
     let mut item_reexports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    // Parse top-level `pub mod ...` and `pub use ...` statements in `src/lib.rs`
+    // Parse top-level `pub mod ...` and `pub use ...` statements in `src/lib.rs` (including multi-line brace imports)
     let mut depth = 0usize;
     let mut stmt = String::new();
     for line in masked.lines() {
         let t = line.trim();
-        if depth == 0 {
+        let continuing_use = stmt.starts_with("pub use ");
+        if depth == 0 || continuing_use {
             if !stmt.is_empty() {
                 stmt.push(' ');
                 stmt.push_str(t);
             } else if t.starts_with("pub mod ") || t.starts_with("pub use ") {
                 stmt.push_str(t);
             }
-            if !stmt.is_empty() && (stmt.contains(';') || stmt.contains('{')) {
+            if !stmt.is_empty() && (stmt.contains(';') || (stmt.starts_with("pub mod ") && stmt.contains('{'))) {
                 if let Some(rest) = stmt.strip_prefix("pub mod ") {
                     let mname = rest
                         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -1694,16 +2179,31 @@ pub(crate) fn resolve_rust_file_exports(crate_dir: &Path, rel_path: &str) -> Opt
         return Some(RustFileAccess::ReexportedItemsAtRoot(items));
     }
     let segs: Vec<&str> = raw_mod_path.split("::").collect();
-    if segs.len() == 2 && pub_mods.contains(segs[0]) {
-        let parent_rs = crate_dir.join(format!("src/{}/mod.rs", segs[0]));
-        let parent_alt = crate_dir.join(format!("src/{}.rs", segs[0]));
-        let psrc = fs::read_to_string(&parent_rs)
-            .or_else(|_| fs::read_to_string(&parent_alt))
-            .unwrap_or_default();
-        let needle_semi = format!("pub mod {};", segs[1]);
-        let needle_brace = format!("pub mod {} {{", segs[1]);
-        if psrc.contains(&needle_semi) || psrc.contains(&needle_brace) {
+    if segs.len() >= 2 && (pub_mods.contains(segs[0]) || glob_reexports.contains(segs[0])) {
+        let mut all_glob = glob_reexports.contains(segs[0]);
+        let mut all_pub = pub_mods.contains(segs[0]);
+        for level in 0..(segs.len() - 1) {
+            let prefix = segs[..=level].join("/");
+            let next = segs[level + 1];
+            let p_mod = crate_dir.join(format!("src/{prefix}/mod.rs"));
+            let p_file = crate_dir.join(format!("src/{prefix}.rs"));
+            let psrc = fs::read_to_string(&p_mod)
+                .or_else(|_| fs::read_to_string(&p_file))
+                .unwrap_or_default();
+            let pm = mask_rust_comments_and_literals(&psrc);
+            let has_pub_mod = pm.contains(&format!("pub mod {next};"))
+                || pm.contains(&format!("pub mod {next} {{"));
+            let has_glob = pm.contains(&format!("pub use {next}::*;"))
+                || pm.contains(&format!("pub use self::{next}::*;"))
+                || pm.contains(&format!("pub use crate::{}::{next}::*;", segs[..=level].join("::")));
+            all_pub &= has_pub_mod;
+            all_glob &= has_glob;
+        }
+        if all_pub {
             return Some(RustFileAccess::ModulePath(raw_mod_path));
+        }
+        if all_glob {
+            return Some(RustFileAccess::ReexportedAllAtRoot);
         }
     }
     None
@@ -1745,6 +2245,7 @@ pub fn run_rust_probe_filtered(
 ) -> Result<ProbeReport, String> {
     let canon_repo = fs::canonicalize(repo_root).map_err(|e| e.to_string())?;
     let crate_ident = crate_ident_from_cargo_toml(&canon_repo)?;
+    let pkg_name = package_name_from_cargo_toml(&canon_repo).unwrap_or_else(|_| crate_ident.clone());
     let mut sigs = Vec::new();
     let mut impls = Vec::new();
 
@@ -1811,6 +2312,22 @@ pub fn run_rust_probe_filtered(
                 impls.push(imp);
             }
         }
+        for (tname, s) in parse_rust_assoc_functions(&mod_path, &src) {
+            if let Some(ref allow) = allowed_items {
+                if !allow.contains(&tname) {
+                    continue;
+                }
+            }
+            if s.name == "new" && seen_impls.contains(&(mod_path.clone(), tname.clone())) {
+                continue;
+            }
+            let qual = format!("{tname}::{}", s.name);
+            if only_funcs.is_none_or(|flt| flt.contains(&s.name) || flt.contains(&qual))
+                && seen_sigs.insert((s.module_path.clone(), s.name.clone()))
+            {
+                sigs.push(s);
+            }
+        }
     }
     let rs_dict = mine_rust_files(&abs_rs_files);
 
@@ -1836,33 +2353,59 @@ pub fn run_rust_probe_filtered(
     fs::create_dir_all(&stage_repo).map_err(|e| e.to_string())?;
 
     let res = (|| -> Result<ProbeReport, String> {
-        copy_rust_repo(&canon_repo, &stage_repo)?;
-        let is_lib_crate = stage_repo.join("src/lib.rs").is_file();
+        let ws_root = find_enclosing_workspace_root(&canon_repo);
+        let copy_src = ws_root.as_deref().unwrap_or(&canon_repo);
+        copy_rust_repo(copy_src, &stage_repo)?;
+        let ws_rel = ws_root
+            .as_ref()
+            .and_then(|w| canon_repo.strip_prefix(w).ok())
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"));
+        let staged_member = ws_rel
+            .as_ref()
+            .map(|rel| stage_repo.join(rel))
+            .unwrap_or_else(|| stage_repo.clone());
+
+        if let Some(ref rel) = ws_rel {
+            let root_manifest = stage_repo.join("Cargo.toml");
+            if let Ok(raw_ws) = fs::read_to_string(&root_manifest) {
+                let clean_ws =
+                    sanitize_staged_cargo_toml(&raw_ws, false, false, Some(rel.as_str()));
+                fs::write(&root_manifest, clean_ws).map_err(|e| e.to_string())?;
+            }
+        }
+
+        let member_manifest = staged_member.join("Cargo.toml");
+        let member_manifest_raw = fs::read_to_string(&member_manifest)
+            .map_err(|e| format!("failed to read staged Cargo.toml: {e}"))?;
+        let is_lib_crate = staged_member.join("src/lib.rs").is_file()
+            || member_manifest_raw.lines().any(|l| l.trim() == "[lib]");
         let root_prefix = if is_lib_crate {
             crate_ident.as_str()
         } else {
             "crate"
         };
-        let test_src = synthesize_rust_probe_test(root_prefix, &sigs, &impls, &rs_dict);
+        let test_src = synthesize_rust_probe_test(root_prefix, &sigs, &impls, &rs_dict, is_lib_crate);
 
         let target_dir = shared_target_dir
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| stage.join("cargo-target"));
 
         let specs: [(&str, Vec<String>, Option<&str>); 3] = if is_lib_crate {
-            fs::create_dir_all(stage_repo.join("tests")).map_err(|e| e.to_string())?;
-            fs::write(stage_repo.join("tests/verso_auto_probe.rs"), &test_src)
+            let clean_manifest = sanitize_staged_cargo_toml(&member_manifest_raw, true, true, None);
+            fs::write(&member_manifest, clean_manifest).map_err(|e| e.to_string())?;
+            fs::write(staged_member.join(".verso_probe_bin.rs"), &test_src)
                 .map_err(|e| e.to_string())?;
             [
                 (
                     "cargo_debug",
                     vec![
                         "cargo".into(),
-                        "test".into(),
+                        "build".into(),
                         "--offline".into(),
-                        "--no-run".into(),
                         "--message-format=json".into(),
-                        "--test".into(),
+                        "-p".into(),
+                        pkg_name.clone(),
+                        "--bin".into(),
                         "verso_auto_probe".into(),
                     ],
                     None,
@@ -1871,12 +2414,13 @@ pub fn run_rust_probe_filtered(
                     "cargo_release",
                     vec![
                         "cargo".into(),
-                        "test".into(),
+                        "build".into(),
                         "--offline".into(),
                         "--release".into(),
-                        "--no-run".into(),
                         "--message-format=json".into(),
-                        "--test".into(),
+                        "-p".into(),
+                        pkg_name.clone(),
+                        "--bin".into(),
                         "verso_auto_probe".into(),
                     ],
                     None,
@@ -1885,12 +2429,13 @@ pub fn run_rust_probe_filtered(
                     "cargo_release_overflow",
                     vec![
                         "cargo".into(),
-                        "test".into(),
+                        "build".into(),
                         "--offline".into(),
                         "--release".into(),
-                        "--no-run".into(),
                         "--message-format=json".into(),
-                        "--test".into(),
+                        "-p".into(),
+                        pkg_name.clone(),
+                        "--bin".into(),
                         "verso_auto_probe".into(),
                     ],
                     Some("-C overflow-checks=on"),
@@ -1899,7 +2444,10 @@ pub fn run_rust_probe_filtered(
         } else {
             // Binary-only crate (no src/lib.rs): append an isolated #[cfg(test)] module inside
             // the ephemeral staged src/main.rs so `crate::<mod>::<fn>` resolves cleanly!
-            let main_rs = stage_repo.join("src/main.rs");
+            let clean_manifest =
+                sanitize_staged_cargo_toml(&member_manifest_raw, false, false, None);
+            fs::write(&member_manifest, clean_manifest).map_err(|e| e.to_string())?;
+            let main_rs = staged_member.join("src/main.rs");
             let mut existing = fs::read_to_string(&main_rs)
                 .map_err(|e| format!("binary crate missing src/main.rs: {e}"))?;
             existing.push_str("\n#[cfg(test)]\nmod verso_auto_probe_mod {\n");
@@ -1915,6 +2463,8 @@ pub fn run_rust_probe_filtered(
                         "--offline".into(),
                         "--no-run".into(),
                         "--message-format=json".into(),
+                        "-p".into(),
+                        pkg_name.clone(),
                         "--bins".into(),
                     ],
                     None,
@@ -1928,6 +2478,8 @@ pub fn run_rust_probe_filtered(
                         "--release".into(),
                         "--no-run".into(),
                         "--message-format=json".into(),
+                        "-p".into(),
+                        pkg_name.clone(),
                         "--bins".into(),
                     ],
                     None,
@@ -1941,6 +2493,8 @@ pub fn run_rust_probe_filtered(
                         "--release".into(),
                         "--no-run".into(),
                         "--message-format=json".into(),
+                        "-p".into(),
+                        pkg_name.clone(),
                         "--bins".into(),
                     ],
                     Some("-C overflow-checks=on"),
@@ -1970,7 +2524,7 @@ pub fn run_rust_probe_filtered(
                 &stage_repo,
                 &[stage_repo.clone(), target_dir.clone(), build_tmp],
                 &[],
-                std::slice::from_ref(&canon_repo),
+                &[copy_src.to_path_buf()],
                 &env,
                 false,
                 60,
@@ -2003,20 +2557,31 @@ pub fn run_rust_probe_filtered(
                 if let Ok(v) = crate::json::parse(line) {
                     if v.get("reason").and_then(|x| x.as_str()) == Some("compiler-artifact") {
                         if let Some(e) = v.get("executable").and_then(|x| x.as_str()) {
-                            exe_path = Some(e.to_string());
+                            let is_probe_bin = v
+                                .get("target")
+                                .and_then(|t| t.get("name"))
+                                .and_then(|n| n.as_str())
+                                == Some("verso_auto_probe");
+                            if is_probe_bin || exe_path.is_none() {
+                                exe_path = Some(e.to_string());
+                            }
                         }
                     }
                 }
             }
             let Some(exe) = exe_path else {
-                return Err(format!("cargo built no test executable for {pname}"));
+                return Err(format!("cargo built no probe executable for {pname}"));
             };
-            let rcmd = vec![
-                exe,
-                "verso_auto_probe_all".into(),
-                "--nocapture".into(),
-                "--test-threads=1".into(),
-            ];
+            let rcmd = if is_lib_crate {
+                vec![exe]
+            } else {
+                vec![
+                    exe,
+                    "verso_auto_probe_all".into(),
+                    "--nocapture".into(),
+                    "--test-threads=1".into(),
+                ]
+            };
             let rres = run_command(&rcmd, &stage_repo, &env, true, &[], 20)?;
             let parsed = parse_probe_stream(&rres.stdout);
 
@@ -2099,7 +2664,16 @@ pub fn run_rust_probe_filtered(
 
         let total_inputs = runs.iter().map(|r| r.calls_completed).max().unwrap_or(0);
         let passed = findings.is_empty();
-        let mut func_names: Vec<String> = sigs.iter().map(|x| x.name.clone()).collect();
+        let mut func_names: Vec<String> = sigs
+            .iter()
+            .map(|x| {
+                if x.module_path.is_empty() {
+                    x.name.clone()
+                } else {
+                    format!("{}::{}", x.module_path, x.name)
+                }
+            })
+            .collect();
         for imp in &impls {
             for m in &imp.methods {
                 func_names.push(format!("{}::{}", imp.type_name, m.name));
@@ -2136,7 +2710,12 @@ fn copy_rust_repo(src: &Path, dst: &Path) -> Result<(), String> {
         let ns = name.to_string_lossy();
         if matches!(
             ns.as_ref(),
-            ".git" | "target" | ".verso-work" | ".verso-receipts"
+            ".git"
+                | "target"
+                | ".verso-work"
+                | ".verso-receipts"
+                | "rust-toolchain"
+                | "rust-toolchain.toml"
         ) {
             continue;
         }
@@ -2230,6 +2809,69 @@ mod tests {
         assert_eq!(imps[0].methods.len(), 2);
         assert!(!imps[0].methods[0].is_mut);
         assert!(imps[0].methods[1].is_mut);
+    }
+
+    #[test]
+    fn rust_parser_supports_asref_generics_where_clauses_assoc_fns_and_manifest_sanitization() {
+        let src = r#"
+            pub fn slugify<S: AsRef<str>>(s: S) -> String { s.as_ref().to_string() }
+            pub fn parse_size<T: AsRef<[u8]>>(src: T) -> Result<u64, ()> { Ok(src.as_ref().len() as u64) }
+            pub fn encode_attr<S: ?Sized + AsRef<str>>(text: &S) -> String { text.as_ref().to_string() }
+            pub fn bad_ref_sized<S: AsRef<str>>(text: &S) -> String { text.as_ref().to_string() }
+            pub fn with_where<S>(s: S) -> usize where S: AsRef<str> + Send { s.as_ref().len() }
+            pub fn static_only(s: &'static str) -> usize { s.len() }
+            pub struct Document<'a>(&'a str);
+            impl<'a> Document<'a> {
+                pub fn parse(text: &'a str) -> Result<Self, ()> { Ok(Self(text)) }
+            }
+            pub struct Matcher;
+            impl Matcher {
+                pub fn from_bytes<B: AsRef<[u8]>>(b: B) -> Option<Self> { let _ = b.as_ref(); Some(Self) }
+            }
+        "#;
+        let fns = parse_rust_functions("", src);
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["slugify", "parse_size", "encode_attr", "with_where"]);
+
+        let assoc = parse_rust_assoc_functions("", src);
+        let assoc_names: Vec<String> = assoc
+            .iter()
+            .map(|(t, s)| format!("{t}::{}", s.name))
+            .collect();
+        assert_eq!(assoc_names, vec!["Document::parse", "Matcher::from_bytes"]);
+
+        let manifest = r#"
+[package]
+name = "demo-crate"
+version = "0.1.0"
+
+[dependencies]
+foo = "1"
+
+[dev-dependencies]
+criterion = "0.8"
+
+[target.'cfg(not(miri))'.dev-dependencies]
+proptest = "1"
+
+[[bench]]
+name = "b"
+harness = false
+
+[profile.release]
+lto = true
+panic = "abort"
+opt-level = 3
+"#;
+        let clean = sanitize_staged_cargo_toml(manifest, true, true, None);
+        assert!(clean.contains("foo = \"1\""));
+        assert!(!clean.contains("criterion"));
+        assert!(!clean.contains("proptest"));
+        assert!(!clean.contains("[[bench]]"));
+        assert!(!clean.contains("lto = true"));
+        assert!(!clean.contains("panic = \"abort\""));
+        assert!(clean.contains("opt-level = 3"));
+        assert!(clean.contains("name = \"verso_auto_probe\""));
     }
 }
 
